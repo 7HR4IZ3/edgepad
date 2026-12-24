@@ -1,0 +1,279 @@
+/// The touchpad: finds it, takes it from the desktop while the key is held, and hands touches back.
+namespace edgepad.pad
+
+pub const MAX_SLOTS: u64 = 10
+
+const EV_SYN: i32 = 0
+const EV_KEY: i32 = 1
+const EV_ABS: i32 = 3
+const SYN_REPORT: i32 = 0
+const SYN_DROPPED: i32 = 3
+const BTN_LEFT: i32 = 0x110
+const BTN_TOUCH: i32 = 0x14A
+const ABS_X: i32 = 0
+const ABS_Y: i32 = 1
+const ABS_MT_SLOT: i32 = 0x2F
+const ABS_MT_X: i32 = 0x35
+const ABS_MT_Y: i32 = 0x36
+const ABS_MT_ID: i32 = 0x39
+/// `BTN_TOOL_*` for one to five fingers.
+const TOOLS: [i32; 5] = [0x145, 0x14D, 0x14E, 0x14F, 0x148]
+
+/// `EAGAIN` as the C side returns it.
+const BUSY: i32 = -16
+const EACCES: i32 = -13
+const EPERM: i32 = -1
+
+@derive(Show) pub enum Error {
+    /// There is no multitouch touchpad.
+    NotFound,
+    /// The system rule that lets you use the touchpad isn't installed.
+    NoAccess(str),
+    /// The touchpad went away, as when a driver reloads.
+    Gone,
+}
+
+@derive(Copy) pub struct Slot { id: i32 = -1, x: i32 = 0, y: i32 = 0 }
+
+pub struct Pad {
+    pub fd: i32
+    clone: i32
+    /// xmin xmax xres ymin ymax yres
+    range: [i32; 6]
+    slots: [Slot; 10]
+    slot: u64 = 0
+    pub clicked: bool = false
+    dropped: bool = false
+    /// The events of the current frame, as (type, code, value).
+    frame: Vec<i32>
+    pub grabbed: bool = false
+}
+
+/// One complete report from the touchpad.
+pub struct Frame { pub touches: Vec<edgepad.engine.Touch>, pub raw: Vec<i32>, pub clicked: bool }
+
+fn is_denied(code: i32) -> bool { code == EACCES || code == EPERM }
+
+/// Opens the first touchpad under `/dev/input`, or the one at `path`.
+pub fn Pad.open(path: str) -> Pad needs { edgepad.Sys, std.sys.Fs } fails { Error } {
+    let candidates: Vec<str> = []
+    if path.is_empty() {
+        for e in std.sys.Fs.list("/dev/input") ?? [] { if e.name.starts_with("event") { candidates.push("/dev/input/${e.name}") } }
+        candidates.sort()
+    } else {
+        candidates.push(path.clone())
+    }
+    let denied = false
+    for p in candidates {
+        let fd = edgepad.Sys.open(std.bytes.of_str(p))
+        if fd < 0 {
+            denied = denied || is_denied(fd)
+            continue
+        }
+        let range: [i32; 6] = [0; 6]
+        if edgepad.Sys.pad_info(fd, mut range) != 0 {
+            let _ = edgepad.Sys.close(fd)
+            continue
+        }
+        let clone = edgepad.Sys.clone_pad(fd)
+        if clone < 0 {
+            let _ = edgepad.Sys.close(fd)
+            if is_denied(clone) { fail .NoAccess("/dev/uinput") }
+            fail .Gone
+        }
+        return Pad { fd, clone, range, slots: [Slot {}; 10], frame: [] }
+    }
+    if denied { fail .NoAccess("the touchpad") }
+    fail .NotFound
+}
+
+pub fn Pad.close(mut p: Pad) needs { edgepad.Sys } {
+    let _ = edgepad.Sys.close(p.fd)
+    let _ = edgepad.Sys.close(p.clone)
+    p.grabbed = false
+}
+
+/// The size in millimetres. A touchpad that doesn't say counts as 100 mm wide.
+pub fn Pad.size(p: Pad) -> (f64, f64) {
+    let dx = (p.range[1] - p.range[0]).to_f64()
+    let dy = (p.range[4] - p.range[3]).to_f64()
+    if p.range[2] <= 0 || p.range[5] <= 0 { return (100.0, 100.0 * dy / dx) }
+    (dx / p.range[2].to_f64(), dy / p.range[5].to_f64())
+}
+
+/// Takes the touchpad from the desktop. Waits, by answering false, while a finger is down, because
+/// the desktop would never see that finger lift.
+pub fn Pad.grab(mut p: Pad) -> bool needs { edgepad.Sys } fails { Error } {
+    if p.grabbed { return true }
+    let before = edgepad.Sys.touching(p.fd)
+    if before < 0 { fail .Gone }
+    if before > 0 { return false }
+    let r = edgepad.Sys.grab(p.fd, 1)
+    if r == BUSY { return false }
+    if r < 0 { fail .Gone }
+    // Everything read so far happened before the grab, so the state below replaces it.
+    let old: [i32; 192] = [0; 192]
+    while edgepad.Sys.read_events(p.fd, mut old) > 0 {}
+    if edgepad.Sys.touching(p.fd) != 0 {
+        let _ = edgepad.Sys.grab(p.fd, 0)
+        return false
+    }
+    // The kernel leaves out values that didn't change, so start from the ones it remembers.
+    let n = MAX_SLOTS
+    let now: [i32; 1] = [0]
+    let xs: [i32; 10] = [0; 10]
+    let ys: [i32; 10] = [0; 10]
+    let _ = edgepad.Sys.slots(p.fd, ABS_MT_SLOT, mut now)
+    let _ = edgepad.Sys.slots(p.fd, ABS_MT_X, mut xs)
+    let _ = edgepad.Sys.slots(p.fd, ABS_MT_Y, mut ys)
+    for i in 0..n { p.slots[i] = Slot { id: -1, x: xs[i], y: ys[i] } }
+    p.slot = std.num.max(now[0], 0).to_u64()
+    p.clicked = false
+    p.dropped = false
+    p.frame.clear()
+    p.grabbed = true
+    true
+}
+
+/// Gives the touchpad back to the desktop. Call it only when no finger is down.
+pub fn Pad.release(mut p: Pad) needs { edgepad.Sys } {
+    if p.grabbed { let _ = edgepad.Sys.grab(p.fd, 0) }
+    p.grabbed = false
+}
+
+fn Pad.touches(p: Pad) -> Vec<edgepad.engine.Touch> {
+    let (w, h) = p.size()
+    let out: Vec<edgepad.engine.Touch> = []
+    for s in p.slots {
+        if s.id < 0 { continue }
+        out.push(edgepad.engine.Touch {
+            id: s.id
+            x: (s.x - p.range[0]).to_f64() / (p.range[1] - p.range[0]).to_f64() * w
+            y: (s.y - p.range[3]).to_f64() / (p.range[4] - p.range[3]).to_f64() * h
+        })
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// Applies one event. Answers whether it completes a frame.
+pub fn Pad.apply(mut p: Pad, kind: i32, code: i32, value: i32) -> bool {
+    if kind == EV_SYN && code == SYN_DROPPED {
+        p.dropped = true
+        return false
+    }
+    if kind == EV_SYN && code == SYN_REPORT {
+        if p.dropped {
+            // Events were lost. Treat every finger as lifted; those still down count again after
+            // they lift.
+            p.dropped = false
+            p.clicked = false
+            p.frame.clear()
+            for i in 0..MAX_SLOTS { p.slots[i].id = -1 }
+        }
+        return true
+    }
+    if p.dropped { return false }
+    for v in [kind, code, value] { p.frame.push(v) }
+    if kind == EV_KEY && code == BTN_LEFT { p.clicked = value != 0 }
+    if kind == EV_ABS {
+        if code == ABS_MT_SLOT { p.slot = std.num.max(value, 0).to_u64() }
+        if p.slot < MAX_SLOTS {
+            if code == ABS_MT_ID { p.slots[p.slot].id = value }
+            if code == ABS_MT_X { p.slots[p.slot].x = value }
+            if code == ABS_MT_Y { p.slots[p.slot].y = value }
+        }
+    }
+    false
+}
+
+/// Reads every complete frame that is waiting.
+pub fn Pad.read(mut p: Pad) -> Vec<Frame> needs { edgepad.Sys } fails { Error } {
+    let frames: Vec<Frame> = []
+    let ev: [i32; 192] = [0; 192]
+    while true {
+        let n = edgepad.Sys.read_events(p.fd, mut ev)
+        if n < 0 { fail .Gone }
+        if n == 0 { break }
+        for i in 0..n.to_u64() {
+            if p.apply(ev[i * 3], ev[i * 3 + 1], ev[i * 3 + 2]) {
+                let raw = std.mem.take(mut p.frame)
+                frames.push(Frame { touches: p.touches(), raw, clicked: p.clicked })
+            }
+        }
+    }
+    frames
+}
+
+fn push3(mut v: Vec<i32>, kind: i32, code: i32, value: i32) {
+    v.push(kind)
+    v.push(code)
+    v.push(value)
+}
+
+/// Shows the desktop the fingers that are down right now, on the copy of the touchpad.
+pub fn Pad.hand_over(p: Pad) needs { edgepad.Sys } {
+    let out: Vec<i32> = []
+    let count: u64 = 0
+    for i in 0..MAX_SLOTS {
+        let s = p.slots[i]
+        if s.id < 0 { continue }
+        push3(mut out, EV_ABS, ABS_MT_SLOT, i.to_i32())
+        push3(mut out, EV_ABS, ABS_MT_ID, s.id)
+        push3(mut out, EV_ABS, ABS_MT_X, s.x)
+        push3(mut out, EV_ABS, ABS_MT_Y, s.y)
+        if count == 0 {
+            push3(mut out, EV_ABS, ABS_X, s.x)
+            push3(mut out, EV_ABS, ABS_Y, s.y)
+        }
+        count += 1
+    }
+    if count == 0 { return }
+    push3(mut out, EV_KEY, BTN_TOUCH, 1)
+    push3(mut out, EV_KEY, TOOLS[std.num.min(count, 5) - 1], 1)
+    if p.clicked { push3(mut out, EV_KEY, BTN_LEFT, 1) }
+    // The next raw frame may continue in the current slot without naming it.
+    push3(mut out, EV_ABS, ABS_MT_SLOT, p.slot.to_i32())
+    push3(mut out, EV_SYN, SYN_REPORT, 0)
+    let _ = edgepad.Sys.emit(p.clone, out)
+}
+
+/// Repeats one raw frame on the copy.
+pub fn Pad.forward(p: Pad, raw: [i32]) needs { edgepad.Sys } {
+    let out = raw.to_vec()
+    push3(mut out, EV_SYN, SYN_REPORT, 0)
+    let _ = edgepad.Sys.emit(p.clone, out)
+}
+
+/// Lifts everything on the copy, so the desktop never keeps a finger that isn't there.
+pub fn Pad.lift(p: Pad) needs { edgepad.Sys } {
+    let out: Vec<i32> = []
+    for i in 0..MAX_SLOTS {
+        push3(mut out, EV_ABS, ABS_MT_SLOT, i.to_i32())
+        push3(mut out, EV_ABS, ABS_MT_ID, -1)
+    }
+    for t in TOOLS { push3(mut out, EV_KEY, t, 0) }
+    push3(mut out, EV_KEY, BTN_LEFT, 0)
+    push3(mut out, EV_KEY, BTN_TOUCH, 0)
+    push3(mut out, EV_SYN, SYN_REPORT, 0)
+    let _ = edgepad.Sys.emit(p.clone, out)
+}
+
+/// Repeats a tap that edgepad held back, so the desktop decides whether it is a click.
+pub fn Pad.tap(p: Pad, t: edgepad.engine.Touch) needs { edgepad.Sys } {
+    let (w, h) = p.size()
+    let x = p.range[0] + (t.x / w * (p.range[1] - p.range[0]).to_f64()).to_i32()
+    let y = p.range[3] + (t.y / h * (p.range[4] - p.range[3]).to_f64()).to_i32()
+    let out: Vec<i32> = []
+    push3(mut out, EV_ABS, ABS_MT_SLOT, 0)
+    push3(mut out, EV_ABS, ABS_MT_ID, std.num.max(t.id, 0))
+    push3(mut out, EV_ABS, ABS_MT_X, x)
+    push3(mut out, EV_ABS, ABS_MT_Y, y)
+    push3(mut out, EV_ABS, ABS_X, x)
+    push3(mut out, EV_ABS, ABS_Y, y)
+    push3(mut out, EV_KEY, BTN_TOUCH, 1)
+    push3(mut out, EV_KEY, TOOLS[0], 1)
+    push3(mut out, EV_SYN, SYN_REPORT, 0)
+    let _ = edgepad.Sys.emit(p.clone, out)
+    p.lift()
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=edgepad settings
+Comment=Choose what the touchpad does while Alt is held
+Exec=sh -c "exec \\"\\$HOME/.local/bin/edgepad\\" settings"
+Icon=edgepad
+Categories=Settings;HardwareSettings;
+Keywords=touchpad;gesture;volume;brightness;media;
+StartupNotify=false
+StartupWMClass=edgepad

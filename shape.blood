@@ -1,0 +1,194 @@
+/// Recognizes a shape drawn with one finger by comparing it with templates.
+///
+/// Both strokes become `POINTS` evenly spaced points, centred and scaled to the same size. The
+/// score is the mean distance between matching points, so 0 is a perfect match. Size, position,
+/// direction of drawing and a small tilt don't matter; for a closed shape, neither does the start.
+namespace edgepad.shape
+
+@derive(Copy, Show) pub struct Pt { pub x: f64, pub y: f64 }
+
+pub struct Template {
+    pub name: str
+    pub points: Vec<Pt>
+    pub closed: bool
+    /// The direction of drawing matters, as for a swipe.
+    pub directed: bool
+}
+
+@derive(Show) pub struct Match { pub name: str, pub score: f64 }
+
+pub const POINTS: u64 = 48
+/// The worst score that still counts as a match.
+pub const ACCEPT: f64 = 0.17
+/// The next best shape with another name has to score at least this many times worse. A ratio, not
+/// a difference, because a circle and a square are never far apart but good drawings score near 0.
+pub const MARGIN: f64 = 1.2
+
+pub fn distance(a: Pt, b: Pt) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+
+pub fn length(stroke: [Pt]) -> f64 {
+    let sum = 0.0
+    for i in 1..std.num.max(stroke.len(), 1) { sum += distance(stroke[i - 1], stroke[i]) }
+    sum
+}
+
+fn resample(stroke: [Pt]) -> Vec<Pt> {
+    let out: Vec<Pt> = Vec.with_capacity<Pt>(POINTS)
+    if stroke.len() == 0 { return out }
+    let step = length(stroke) / (POINTS - 1).to_f64()
+    let last = stroke[0]
+    out.push(last)
+    if step > 0.0 {
+        let walked = 0.0
+        let i: u64 = 1
+        while i < stroke.len() && out.len() < POINTS {
+            let d = distance(last, stroke[i])
+            if d > 0.0 && walked + d >= step {
+                let t = (step - walked) / d
+                last = Pt { x: last.x + t * (stroke[i].x - last.x), y: last.y + t * (stroke[i].y - last.y) }
+                out.push(last)
+                walked = 0.0
+            } else {
+                walked += d
+                last = stroke[i]
+                i += 1
+            }
+        }
+    }
+    let end = stroke[stroke.len() - 1]
+    while out.len() < POINTS { out.push(end) }
+    out
+}
+
+/// `POINTS` points around (0, 0), with the longer side of their box scaled to 1.
+pub fn normalize(stroke: [Pt]) -> Vec<Pt> {
+    let pts = resample(stroke)
+    if pts.len() == 0 { return pts }
+    let lo = pts[0]
+    let hi = pts[0]
+    let cx = 0.0
+    let cy = 0.0
+    for p in pts {
+        lo = Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+        hi = Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+        cx += p.x
+        cy += p.y
+    }
+    let n = pts.len().to_f64()
+    let size = std.f64.max(std.f64.max(hi.x - lo.x, hi.y - lo.y), 0.000001)
+    [Pt { x: (p.x - cx / n) / size, y: (p.y - cy / n) / size } for p in pts]
+}
+
+fn mean_distance(a: [Pt], b: [Pt], shift: u64, reversed: bool, tilt: f64) -> f64 {
+    let sin = std.f64.sin(tilt)
+    let cos = std.f64.cos(tilt)
+    let sum = 0.0
+    for i in 0..POINTS {
+        let k = (i + shift) % POINTS
+        let q = if reversed { b[POINTS - 1 - k] } else { b[k] }
+        sum += std.f64.hypot(a[i].x - (q.x * cos - q.y * sin), a[i].y - (q.x * sin + q.y * cos))
+    }
+    sum / POINTS.to_f64()
+}
+
+/// The score of an already normalized stroke against one template.
+pub fn score(stroke: [Pt], t: Template) -> f64 {
+    let best = std.f64.INFINITY
+    let shifts = if t.closed { POINTS / 2 } else { 1 }
+    for tilt_step in 0..5 {
+        let tilt = (tilt_step.to_f64() - 2.0) * 0.15
+        for shift in 0..shifts {
+            best = std.f64.min(best, mean_distance(stroke, t.points, shift * 2, false, tilt))
+            if !t.directed { best = std.f64.min(best, mean_distance(stroke, t.points, shift * 2, true, tilt)) }
+        }
+    }
+    best
+}
+
+/// The template that fits best, if it fits well enough and no other shape is about as good.
+pub fn recognize(stroke: [Pt], templates: [Template]) -> Option<Match> {
+    if stroke.len() < 2 { return .None }
+    let pts = normalize(stroke)
+    let best: Option<u64> = .None
+    let best_score = std.f64.INFINITY
+    let scores = [score(pts, t) for t in templates]
+    for i in 0..scores.len() {
+        if scores[i] < best_score { best_score = scores[i]; best = .Some(i) }
+    }
+    let .Some(b) = best else { return .None }
+    if best_score > ACCEPT { return .None }
+    for i in 0..scores.len() {
+        if templates[i].name != templates[b].name && scores[i] < best_score * MARGIN { return .None }
+    }
+    .Some(Match { name: templates[b].name.clone(), score: best_score })
+}
+
+/// A template learned from one example stroke.
+pub fn learned(name: str, stroke: [Pt]) -> Template { from_points(name, normalize(stroke)) }
+
+fn from_points(name: str, move points: Vec<Pt>) -> Template {
+    let closed = points.len() > 0 && distance(points[0], points[points.len() - 1]) < 0.3
+    Template { name: name.clone(), points, closed, directed: false }
+}
+
+fn polyline(name: str, corners: [Pt], closed: bool, directed: bool) -> Template {
+    Template { name: name.clone(), points: normalize(corners), closed, directed }
+}
+
+fn p(x: f64, y: f64) -> Pt { Pt { x, y } }
+
+pub const BUILTIN: [str; 11] = ["circle", "tick", "z", "square", "triangle", "caret", "v", "up", "down", "left", "right"]
+
+/// The shapes edgepad knows without being taught.
+pub fn builtin(name: str) -> Option<Template> {
+    match name {
+        "circle" => {
+            let ring: Vec<Pt> = []
+            for i in 0..=64 {
+                let a = i.to_f64() / 64.0 * 2.0 * std.f64.PI
+                ring.push(Pt { x: std.f64.cos(a), y: std.f64.sin(a) })
+            }
+            .Some(polyline(name, ring, true, false))
+        }
+        "tick" => .Some(polyline(name, [p(0.0, 0.55), p(0.35, 1.0), p(1.0, 0.0)], false, false))
+        "z" => .Some(polyline(name, [p(0.0, 0.0), p(1.0, 0.0), p(0.0, 1.0), p(1.0, 1.0)], false, false))
+        "square" => .Some(polyline(name, [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0), p(0.0, 0.0)], true, false))
+        "triangle" => .Some(polyline(name, [p(0.5, 0.0), p(1.0, 0.87), p(0.0, 0.87), p(0.5, 0.0)], true, false))
+        "caret" => .Some(polyline(name, [p(0.0, 1.0), p(0.5, 0.0), p(1.0, 1.0)], false, false))
+        "v" => .Some(polyline(name, [p(0.0, 0.0), p(0.5, 1.0), p(1.0, 0.0)], false, false))
+        "up" => .Some(polyline(name, [p(0.0, 1.0), p(0.0, 0.0)], false, true))
+        "down" => .Some(polyline(name, [p(0.0, 0.0), p(0.0, 1.0)], false, true))
+        "left" => .Some(polyline(name, [p(1.0, 0.0), p(0.0, 0.0)], false, true))
+        "right" => .Some(polyline(name, [p(0.0, 0.0), p(1.0, 0.0)], false, true))
+        _ => .None
+    }
+}
+
+/// One line per template: its name, then its points.
+pub fn encode(templates: [Template]) -> str {
+    let out = ""
+    for t in templates {
+        out.push(t.name)
+        for q in t.points { out.push(" ${q.x},${q.y}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Reads what `encode` wrote. A damaged line is skipped, so the other shapes still work.
+pub fn decode(text: str) -> Vec<Template> {
+    let out: Vec<Template> = []
+    for line in text.lines() {
+        let words = line.split(" ")
+        let points: Vec<Pt> = []
+        for i in 1..std.num.max(words.len(), 1) {
+            let xy = words[i].split(",")
+            if xy.len() != 2 { continue }
+            let x = std.num.parse_f64(xy[0]) ?? continue
+            let y = std.num.parse_f64(xy[1]) ?? continue
+            points.push(Pt { x, y })
+        }
+        if points.len() == POINTS { out.push(from_points(words[0], points)) }
+    }
+    out
+}

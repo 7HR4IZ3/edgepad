@@ -1,0 +1,36 @@
+namespace edgepad.pad
+
+fn test_pad() -> Pad { Pad { fd: -1, clone: -1, range: [0, 1300, 10, 0, 780, 10], slots: [Slot {}; 10], frame: [] } }
+
+test "events become fingers in millimetres, the longest down first" {
+    let p = test_pad()
+    assert !p.apply(EV_ABS, ABS_MT_SLOT, 1)
+    assert !p.apply(EV_ABS, ABS_MT_ID, 40)
+    let _ = p.apply(EV_ABS, ABS_MT_X, 650)
+    let _ = p.apply(EV_ABS, ABS_MT_Y, 390)
+    assert p.apply(EV_SYN, SYN_REPORT, 0)
+    let _ = p.apply(EV_ABS, ABS_MT_SLOT, 0)
+    let _ = p.apply(EV_ABS, ABS_MT_ID, 41)
+    let t = p.touches()
+    assert t.len() == 2 && t[0].id == 40
+    assert t[0].x == 65.0 && t[0].y == 39.0
+    assert p.frame.len() == 18
+}
+
+test "lost events lift every finger and are not half applied" {
+    let p = test_pad()
+    let _ = p.apply(EV_ABS, ABS_MT_ID, 40)
+    let _ = p.apply(EV_KEY, BTN_LEFT, 1)
+    assert p.clicked
+    let _ = p.apply(EV_SYN, SYN_DROPPED, 0)
+    let _ = p.apply(EV_ABS, ABS_MT_ID, 99)
+    assert p.apply(EV_SYN, SYN_REPORT, 0)
+    assert p.touches().len() == 0 && !p.clicked
+}
+
+test "a slot past the last one is ignored" {
+    let p = test_pad()
+    let _ = p.apply(EV_ABS, ABS_MT_SLOT, 12)
+    let _ = p.apply(EV_ABS, ABS_MT_ID, 5)
+    assert p.touches().len() == 0
+}

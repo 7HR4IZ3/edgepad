@@ -1,0 +1,46 @@
+namespace edgepad.config
+
+fn message(text: str) -> str { try { let _ = parse(text)?; "ok" } catch { e => e.message.clone() } }
+
+test "the default settings are the ones in the video" {
+    let c = parse(DEFAULT)?
+    assert c.hud == .Pad
+    assert c.left.kind == .Brightness && c.right.kind == .Volume && c.bottom.kind == .Steps
+    assert c.bottom.up == "playerctl position 5+"
+    assert c.on_use.contains("send_shortcut") && c.on_use.ends_with("'") && c.show_after_ms == 500.0
+    assert c.buttons.len() == 7
+    assert c.buttons[6].label == "Mute" && c.buttons[6].icon == .Mute
+    assert c.gestures.len() == 3 && c.gestures[0].shape == "circle"
+    for g in c.gestures { assert edgepad.shape.builtin(g.shape).is_some() }
+}
+
+test "an empty file works, without buttons or shapes" {
+    let c = parse("")?
+    assert c.right.kind == .Volume && c.buttons.len() == 0
+}
+
+test "mistakes say what to fix" {
+    assert message("hud = 3") == "hud must be text in quotes"
+    assert message("edge_mm = 90") == "edge_mm must be between 5 and 30"
+    assert message("[left]\nslider = \"volum\"") == "[left] slider = \"volum\" isn't a slider edgepad knows"
+    assert message("[left]\nslider = \"custom\"\ndown = \"a\"") == "[left] needs up"
+    assert message("[[button]]\nlabel = \"A\"") == "button A needs run"
+    assert message("hud = ").starts_with("line 1")
+}
+
+test "a written file reads back as the same settings" {
+    let text = render(parse(DEFAULT)?)
+    assert render(parse(text)?) == text
+    let odd = "hud = \"off\"\nedge_mm = 11.5\n[left]\nslider = \"custom\"\nstep_mm = 7\ndown = \"a\"\nup = \"echo \\\"q\\\" \\\\ 'x'\"\n[bottom]\nslider = \"off\""
+    let c = parse(render(parse(odd)?))?
+    assert c.hud == .Off && c.edge_mm == 11.5 && c.bottom.kind == .Off
+    assert c.left.name == "custom" && c.left.step_mm == 7.0 && c.left.up == "echo \"q\" \\ 'x'"
+}
+
+test "every ready-made action and slider works in the settings" {
+    let known = edgepad.describe.actions()
+    for a in known { assert icon(a.icon).is_some() }
+    for b in parse(DEFAULT)?.buttons { assert known.any { a => a.run == b.run && a.label == b.label } }
+    for s in SLIDERS { assert slider(s).is_some() }
+    for s in edgepad.shape.BUILTIN { assert edgepad.shape.builtin(s).is_some() }
+}

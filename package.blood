@@ -1,0 +1,17 @@
+/// `edgepad`: hold a key and the touchpad's edges become sliders and buttons. Linux + Hyprland.
+/// `sys.c` holds only the system calls Blood has no typed wrapper for (evdev/uinput ioctls,
+/// passing a file descriptor to the compositor, shared memory).
+Package {
+    name: "edgepad"
+    entry: "edgepad.main"
+    // Blood is pre-alpha and changes between releases, so build with the version this was written for.
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["edge_*"]
+        linux: Link { c_sources: ["sys.c"], c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"] }
+    }
+}

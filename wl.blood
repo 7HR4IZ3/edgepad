@@ -1,0 +1,345 @@
+/// A Wayland client with just what an overlay needs, speaking the wire protocol itself: one
+/// layer-shell surface that input passes through, and two Hyprland global shortcuts.
+namespace edgepad.wl
+
+@derive(Show) pub enum Error {
+    /// `$WAYLAND_DISPLAY` or `$XDG_RUNTIME_DIR` isn't set, or nothing listens there.
+    NoCompositor,
+    /// The compositor closed the connection.
+    Gone,
+    /// The compositor lacks this protocol.
+    Missing(str),
+    /// The compositor rejected a request.
+    Protocol(str),
+    NoMemory,
+}
+
+@derive(Copy, Eq, Show) pub enum Event { Pressed, Released }
+
+/// What an object id stands for, which decides how to read its events.
+@derive(Copy, Eq) enum Kind { Free, Display, Registry, Sync, Shm, Layer, Scale, Hold, Cancel, Buffer(u64), Frame, Other }
+
+@derive(Copy) struct Globals {
+    compositor: u32 = 0
+    shm: u32 = 0
+    layer_shell: u32 = 0
+    viewporter: u32 = 0
+    fractional: u32 = 0
+    shortcuts: u32 = 0
+}
+
+pub struct Client {
+    pub fd: i32
+    out: std.bytes.Bytes
+    input: Vec<u8>
+    kinds: Vec<Kind>
+    free: Vec<u32>
+    globals: Globals = Globals {}
+    synced: bool = false
+    events: Vec<Event>
+    /// The logical size of the overlay.
+    width: u32
+    height: u32
+    /// Buffer pixels per logical pixel, in 120ths.
+    pub scale: u32 = 120
+    surface: u32 = 0
+    layer: u32 = 0
+    viewport: u32 = 0
+    fractional: u32 = 0
+    configured: bool = false
+    frame_pending: bool = false
+    /// When the last picture was shown, in `Sys.now_ms()` time.
+    shown_at: i64 = 0
+    buffers: [u32; 2] = [0, 0]
+    busy: [bool; 2] = [false, false]
+    buf_w: u32 = 0
+    buf_h: u32 = 0
+}
+
+const DISPLAY: u32 = 1
+const REGISTRY: u32 = 2
+
+fn Client.new_id(mut c: Client, kind: Kind) -> u32 {
+    if c.free.len() > 0 {
+        let id = c.free[c.free.len() - 1]
+        c.free.truncate(c.free.len() - 1)
+        c.kinds[id.to_u64()] = kind
+        return id
+    }
+    c.kinds.push(kind)
+    (c.kinds.len() - 1).to_u32()
+}
+
+/// Adds one request to the outgoing buffer. `args` is its encoded arguments.
+fn Client.request(mut c: Client, object: u32, opcode: u32, args: [u8]) {
+    c.out.push_u32_le(object)
+    c.out.push_u32_le(((args.len().to_u32() + 8) << 16) | opcode)
+    c.out.push_bytes(args)
+}
+
+fn Client.request_words(mut c: Client, object: u32, opcode: u32, words: [u32]) {
+    let args = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for w in words { args.push_u32_le(w) }
+    c.request(object, opcode, args.view_of())
+}
+
+fn push_string(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+fn Client.flush(mut c: Client, pass_fd: i32) needs { edgepad.Sys } fails { Error } {
+    if c.out.len() == 0 { return }
+    let r = edgepad.Sys.send(c.fd, c.out.view_of(), pass_fd)
+    c.out.clear()
+    if r < 0 { fail .Gone }
+}
+
+/// Sends what is waiting, such as a `hide`.
+pub fn Client.send(mut c: Client) needs { edgepad.Sys } fails { Error } { c.flush(0 - 1)? }
+
+/// Connects, binds what the overlay needs and registers the shortcuts `edgepad:hold`
+/// and `edgepad:cancel`.
+pub fn Client.connect(socket: str, width: u32, height: u32) -> Client needs { edgepad.Sys } fails { Error } {
+    let fd = edgepad.Sys.connect(std.bytes.of_str(socket))
+    if fd < 0 { fail .NoCompositor }
+    let c = Client {
+        fd, width, height, out: std.bytes.Bytes.new(), input: [], events: [], free: []
+        kinds: [Kind.Free, Kind.Display]
+    }
+    let registry = c.new_id(.Registry)
+    c.request_words(DISPLAY, 1, [registry])
+    c.round_trip()?
+    let g = c.globals
+    if g.compositor == 0 { fail .Missing("wl_compositor") }
+    if g.shm == 0 { fail .Missing("wl_shm") }
+    if g.layer_shell == 0 { fail .Missing("zwlr_layer_shell_v1") }
+    if g.shortcuts == 0 { fail .Missing("hyprland_global_shortcuts_manager_v1 (edgepad needs Hyprland)") }
+    c.register(.Hold, "hold", "Turn the touchpad into a control pad while held")
+    c.register(.Cancel, "cancel", "End the hold before the key is let go")
+    c.round_trip()?
+    c
+}
+
+fn Client.register(mut c: Client, kind: Kind, name: str, description: str) {
+    let args = std.bytes.Bytes.new()
+    args.push_u32_le(c.new_id(kind))
+    push_string(mut args, name)
+    push_string(mut args, "edgepad")
+    push_string(mut args, description)
+    push_string(mut args, "")
+    c.request(c.globals.shortcuts, 0, args.view_of())
+}
+
+/// Sends everything and waits until the compositor has handled it.
+fn Client.round_trip(mut c: Client) needs { edgepad.Sys } fails { Error } {
+    c.synced = false
+    let cb = c.new_id(.Sync)
+    c.request_words(DISPLAY, 0, [cb])
+    c.flush(0 - 1)?
+    let deadline = edgepad.Sys.now_ms() + 5000
+    while !c.synced {
+        if edgepad.Sys.now_ms() > deadline { fail .Gone }
+        let _ = edgepad.Sys.poll([c.fd], 200)
+        c.read()?
+    }
+}
+
+/// Reads and handles everything that has arrived.
+fn Client.read(mut c: Client) needs { edgepad.Sys } fails { Error } {
+    let chunk: [u8; 4096] = [0; 4096]
+    while true {
+        let n = edgepad.Sys.recv(c.fd, mut chunk)
+        if n < 0 { fail .Gone }
+        if n == 0 { break }
+        c.input.push_bytes(chunk[0..n.to_u64()])
+    }
+    let at: u64 = 0
+    while c.input.len() - at >= 8 {
+        let object = std.bytes.load_u32_le(c.input, at)
+        let word = std.bytes.load_u32_le(c.input, at + 4)
+        let size = (word >> 16).to_u64()
+        if size < 8 { fail .Protocol("malformed event") }
+        if c.input.len() - at < size { break }
+        let body = c.input.view_of()[at + 8..at + size].to_vec()
+        c.handle(object, word & 0xFFFF, body)?
+        at += size
+    }
+    let rest = c.input.view_of()[at..c.input.len()].to_vec()
+    c.input = rest
+}
+
+/// Handles pending messages and returns the key events among them.
+pub fn Client.dispatch(mut c: Client) -> Vec<Event> needs { edgepad.Sys } fails { Error } {
+    c.read()?
+    c.flush(0 - 1)?
+    std.mem.take(mut c.events)
+}
+
+fn word(body: [u8], i: u64) -> u32 { if body.len() >= i * 4 + 4 { std.bytes.load_u32_le(body, i * 4) } else { 0 } }
+
+fn text(body: [u8], at: u64) -> str {
+    if body.len() < at + 4 { return "" }
+    let len = std.bytes.load_u32_le(body, at).to_u64()
+    if len == 0 || body.len() < at + 4 + len { return "" }
+    std.text.from_utf8_slice(body[at + 4..at + 3 + len]) ?? ""
+}
+
+fn Client.handle(mut c: Client, object: u32, opcode: u32, body: [u8]) fails { Error } {
+    let kind = if object.to_u64() < c.kinds.len() { c.kinds[object.to_u64()] } else { Kind.Free }
+    match kind {
+        .Display => {
+            if opcode == 0 { fail .Protocol(text(body, 8)) }
+            let id = word(body, 0)
+            if id.to_u64() < c.kinds.len() {
+                c.kinds[id.to_u64()] = .Free
+                c.free.push(id)
+            }
+        }
+        .Registry => if opcode == 0 { c.bind(word(body, 0), text(body, 4)) }
+        .Sync => c.synced = true
+        .Frame => c.frame_pending = false
+        .Buffer(i) => c.busy[i] = false
+        .Scale => if word(body, 0) > 0 { c.scale = word(body, 0) }
+        .Hold => c.events.push(if opcode == 0 { Event.Pressed } else { Event.Released })
+        // Nothing starts again until the next press of the hold key.
+        .Cancel => if opcode == 0 { c.events.push(.Released) }
+        .Layer => {
+            if opcode == 0 {
+                c.request_words(c.layer, 6, [word(body, 0)])
+                c.configured = true
+            } else {
+                c.hide()
+            }
+        }
+        .Shm | .Other | .Free => {}
+    }
+}
+
+fn Client.bind(mut c: Client, name: u32, interface: str) {
+    let version: u32 = if interface == "wl_compositor" { 4 } else { 1 }
+    let kind = match interface {
+        "wl_shm" => Kind.Shm
+        "wl_compositor" | "zwlr_layer_shell_v1" | "wp_viewporter" | "wp_fractional_scale_manager_v1" | "hyprland_global_shortcuts_manager_v1" => Kind.Other
+        _ => return
+    }
+    let id = c.new_id(kind)
+    let args = std.bytes.Bytes.new()
+    args.push_u32_le(name)
+    push_string(mut args, interface)
+    args.push_u32_le(version)
+    args.push_u32_le(id)
+    c.request(REGISTRY, 0, args.view_of())
+    match interface {
+        "wl_compositor" => c.globals.compositor = id
+        "wl_shm" => c.globals.shm = id
+        "zwlr_layer_shell_v1" => c.globals.layer_shell = id
+        "wp_viewporter" => c.globals.viewporter = id
+        "wp_fractional_scale_manager_v1" => c.globals.fractional = id
+        _ => c.globals.shortcuts = id
+    }
+}
+
+pub fn Client.visible(c: Client) -> bool { c.surface != 0 }
+
+/// Maps the overlay near the bottom of the focused screen. It never takes focus or input.
+pub fn Client.show(mut c: Client, margin: u32) needs { edgepad.Sys } fails { Error } {
+    if c.surface != 0 { return }
+    let g = c.globals
+    c.surface = c.new_id(.Other)
+    c.request_words(g.compositor, 0, [c.surface])
+    let r#region = c.new_id(.Other)
+    c.request_words(g.compositor, 1, [r#region])
+    c.request_words(c.surface, 5, [r#region])
+    c.request_words(r#region, 0, [])
+    if g.viewporter != 0 {
+        c.viewport = c.new_id(.Other)
+        c.request_words(g.viewporter, 1, [c.viewport, c.surface])
+        if g.fractional != 0 {
+            c.fractional = c.new_id(.Scale)
+            c.request_words(g.fractional, 1, [c.fractional, c.surface])
+        }
+    }
+    c.layer = c.new_id(.Layer)
+    let args = std.bytes.Bytes.new()
+    // No output, so the compositor picks the focused one; layer 3 is the overlay layer.
+    for w in [c.layer, c.surface, 0u32, 3u32] { args.push_u32_le(w) }
+    push_string(mut args, "edgepad")
+    c.request(g.layer_shell, 0, args.view_of())
+    c.request_words(c.layer, 0, [c.width, c.height])
+    c.request_words(c.layer, 1, [2])
+    c.request_words(c.layer, 2, [0xFFFF_FFFF])
+    c.request_words(c.layer, 3, [0, 0, margin, 0])
+    c.request_words(c.surface, 6, [])
+    c.configured = false
+    c.frame_pending = false
+    c.flush(0 - 1)?
+}
+
+pub fn Client.hide(mut c: Client) {
+    if c.surface == 0 { return }
+    if c.fractional != 0 { c.request_words(c.fractional, 0, []) }
+    if c.viewport != 0 { c.request_words(c.viewport, 0, []) }
+    c.request_words(c.layer, 7, [])
+    c.request_words(c.surface, 0, [])
+    c.surface = 0
+    c.layer = 0
+    c.viewport = 0
+    c.fractional = 0
+    c.configured = false
+    c.frame_pending = false
+}
+
+/// The size to draw at, in real pixels.
+pub fn Client.pixels(c: Client) -> (u64, u64) {
+    let scale = if c.viewport != 0 || c.surface == 0 { c.scale } else { 120 }
+    (((c.width * scale + 60) / 120).to_u64(), ((c.height * scale + 60) / 120).to_u64())
+}
+
+/// Whether a new picture can be shown now.
+pub fn Client.ready(c: Client) -> bool { c.surface != 0 && c.configured && !c.frame_pending && !(c.busy[0] && c.busy[1]) }
+
+/// The screen isn't drawing, as when it is off or locked, so waiting for a frame is pointless.
+pub fn Client.stalled(c: Client, now_ms: i64) -> bool { c.frame_pending && now_ms - c.shown_at > 300 }
+
+fn Client.allocate(mut c: Client, w: u32, h: u32) needs { edgepad.Sys } fails { Error } {
+    for b in c.buffers { if b != 0 { c.request_words(b, 0, []) } }
+    let size = w * h * 4
+    let fd = edgepad.Sys.shm(size.to_u64() * 2)
+    if fd < 0 { fail .NoMemory }
+    defer edgepad.Sys.close(fd)
+    c.flush(0 - 1)?
+    let pool = c.new_id(.Other)
+    c.request_words(c.globals.shm, 0, [pool, size * 2])
+    c.flush(fd)?
+    for i in 0..2u64 {
+        let id = c.new_id(.Buffer(i))
+        // Format 0 is ARGB8888, which every compositor has.
+        c.request_words(pool, 0, [id, size * i.to_u32(), w, h, w * 4, 0])
+        c.buffers[i] = id
+        c.busy[i] = false
+    }
+    c.request_words(pool, 1, [])
+    c.buf_w = w
+    c.buf_h = h
+}
+
+/// Shows premultiplied RGBA pixels, which must have the size `pixels()` gave.
+pub fn Client.present(mut c: Client, rgba: [u8], w: u64, h: u64, alpha: u32) needs { edgepad.Sys } fails { Error } {
+    if !c.ready() { return }
+    if c.buf_w != w.to_u32() || c.buf_h != h.to_u32() { c.allocate(w.to_u32(), h.to_u32())? }
+    let i: u64 = if c.busy[0] { 1 } else { 0 }
+    let _ = edgepad.Sys.blit(i * w * h * 4, rgba, alpha)
+    if c.viewport != 0 { c.request_words(c.viewport, 2, [c.width, c.height]) }
+    c.request_words(c.surface, 1, [c.buffers[i], 0, 0])
+    c.request_words(c.surface, 9, [0, 0, w.to_u32(), h.to_u32()])
+    let cb = c.new_id(.Frame)
+    c.request_words(c.surface, 3, [cb])
+    c.request_words(c.surface, 6, [])
+    c.busy[i] = true
+    c.frame_pending = true
+    c.shown_at = edgepad.Sys.now_ms()
+    c.flush(0 - 1)?
+}

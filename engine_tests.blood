@@ -1,0 +1,94 @@
+namespace edgepad.engine
+
+fn pad() -> Engine {
+    Engine.new(Layout { w: 130.0, h: 78.0, top: 14.0, left: 14.0, right: 14.0, bottom: 14.0, buttons: 5 })
+}
+
+fn at(x: f64, y: f64) -> Touch { Touch { x, y } }
+
+test "every zone is where the video shows it" {
+    let l = pad().layout
+    assert l.zone(at(3.0, 40.0)) == .Left
+    assert l.zone(at(127.0, 40.0)) == .Right
+    assert l.zone(at(65.0, 75.0)) == .Bottom
+    assert l.zone(at(65.0, 40.0)) == .Middle
+    // The corners at the top are buttons, and those at the bottom are sliders.
+    assert l.zone(at(2.0, 2.0)) == .Top
+    assert l.zone(at(128.0, 2.0)) == .Top
+    assert l.zone(at(2.0, 77.0)) == .Left
+}
+
+test "sliding up the right edge reports upward movement" {
+    let e = pad()
+    assert e.step([at(125.0, 60.0)], true, false, 0) == [Event.SlideStart(.Right)]
+    assert e.step([at(125.0, 50.0)], true, false, 10) == [Event.SlideMove { zone: .Right, mm: 10.0 }]
+    // The finger may leave the edge without ending the slide.
+    assert e.step([at(90.0, 55.0)], true, false, 20) == [Event.SlideMove { zone: .Right, mm: 0.0 - 5.0 }]
+    assert e.step([], true, false, 30) == [Event.SlideEnd(.Right)]
+    assert e.mode == .Idle
+}
+
+test "a button runs where the finger lifts" {
+    let e = pad()
+    assert e.step([at(5.0, 5.0)], true, false, 0) == [Event.Hover(.Some(0))]
+    assert e.step([at(60.0, 5.0)], true, false, 50) == [Event.Hover(.Some(2))]
+    assert e.step([], true, false, 90) == [Event.Run(2), Event.Hover(.None)]
+}
+
+test "leaving the button strip, or letting go of the key, cancels" {
+    let e = pad()
+    let _ = e.step([at(5.0, 5.0)], true, false, 0)
+    assert e.step([at(5.0, 40.0)], true, false, 50) == [Event.Hover(.None)]
+    assert e.step([], true, false, 90) == [Event.Hover(.None)]
+
+    let _ = e.step([at(5.0, 5.0)], true, false, 100)
+    assert e.step([at(5.0, 5.0)], false, false, 150) == [Event.Hover(.None)]
+    assert e.mode == .Spent
+    assert e.step([], false, false, 200) == []
+}
+
+test "a tap in the middle is a click and a stroke is a shape" {
+    let e = pad()
+    assert e.step([at(60.0, 40.0)], true, false, 0) == []
+    assert e.step([], true, false, 80) == [Event.Tap(at(60.0, 40.0))]
+
+    let _ = e.step([at(60.0, 40.0)], true, false, 100)
+    for i in 1..20 { let _ = e.step([at(60.0 + i.to_f64(), 40.0)], true, false, 100 + i.to_i64() * 8) }
+    assert e.step([], true, false, 400) == [Event.Drawn]
+    assert e.trail.len() == 20
+
+    // Holding still is neither.
+    let _ = e.step([at(60.0, 40.0)], true, false, 500)
+    assert e.step([], true, false, 1500) == []
+}
+
+test "two fingers and a physical click go to the desktop" {
+    let e = pad()
+    let _ = e.step([at(60.0, 40.0)], true, false, 0)
+    assert e.step([at(60.0, 40.0), at(80.0, 40.0)], true, false, 30) == [Event.PassStart]
+    assert e.step([at(60.0, 30.0), at(80.0, 30.0)], true, false, 60) == []
+    // Letting go of the key doesn't cut a scroll short.
+    assert e.step([at(60.0, 20.0)], false, false, 90) == []
+    assert e.step([], false, false, 120) == [Event.PassEnd]
+
+    let _ = e.step([at(60.0, 40.0)], true, false, 200)
+    assert e.step([at(60.0, 40.0)], true, true, 600) == [Event.PassStart]
+}
+
+test "a palm that lands later doesn't interrupt a slide" {
+    let e = pad()
+    let _ = e.step([at(3.0, 60.0)], true, false, 0)
+    let _ = e.step([at(3.0, 40.0)], true, false, 300)
+    assert e.step([at(3.0, 38.0), at(90.0, 70.0)], true, false, 310) == [Event.SlideMove { zone: .Left, mm: 2.0 }]
+}
+
+test "lifting the sliding finger beside a palm ends the slide without a jump" {
+    let e = pad()
+    let palm = Touch { x: 90.0, y: 5.0, id: 2 }
+    let _ = e.step([Touch { x: 3.0, y: 60.0, id: 1 }], true, false, 0)
+    let _ = e.step([Touch { x: 3.0, y: 40.0, id: 1 }, palm], true, false, 300)
+    assert e.step([palm], true, false, 310) == [Event.SlideEnd(.Left)]
+    assert e.step([palm], true, false, 320) == []
+    assert e.step([], true, false, 330) == []
+    assert e.mode == .Idle
+}

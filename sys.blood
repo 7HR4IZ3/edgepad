@@ -1,0 +1,32 @@
+/// The C side, in `sys.c`. Calls that can fail return `-errno`, which Blood raises as `std.os.Errno`.
+namespace edgepad
+
+pub extern service Sys {
+    fn now_ms() -> i64 = "edge_now_ms"
+
+    fn open(path: [u8]) -> i32 = "edge_open"
+    fn close(fd: i32) -> i32 = "edge_close"
+    fn pad_info(fd: i32, mut out: [i32]) -> i32 = "edge_pad_info"
+    fn slots(fd: i32, code: i32, mut out: [i32]) -> i32 = "edge_slots"
+    fn grab(fd: i32, on: i32) -> i32 = "edge_grab"
+    fn touching(fd: i32) -> i32 = "edge_touching"
+    fn clone_pad(fd: i32) -> i32 = "edge_clone_pad"
+    fn emit(fd: i32, items: [i32]) -> i32 = "edge_emit"
+    fn read_events(fd: i32, mut out: [i32]) -> i32 = "edge_read_events"
+
+    fn connect(path: [u8]) -> i32 = "edge_connect"
+    fn send(sock: i32, bytes: [u8], pass_fd: i32) -> i32 = "edge_send"
+    fn recv(sock: i32, mut out: [u8]) -> i32 = "edge_recv"
+    fn shm(size: u64) -> i32 = "edge_shm"
+    fn blit(offset: u64, rgba: [u8], alpha: u32) -> i32 = "edge_blit"
+    fn poll(fds: [i32], timeout_ms: i32) -> i32 = "edge_poll"
+
+    fn spawn(cmd: [u8], detach: i32) -> i32 = "edge_spawn"
+    fn running(pid: i32) -> i32 = "edge_running"
+    fn capture(cmd: [u8], mut out: [u8]) -> i32 = "edge_capture"
+
+    fn self_path(mut out: [u8]) -> i32 = "edge_self_path"
+    fn lock(path: [u8]) -> i32 = "edge_lock"
+    fn has_owner(path: [u8]) -> i32 = "edge_has_owner"
+    fn stop_owner(path: [u8]) -> i32 = "edge_stop_owner"
+}

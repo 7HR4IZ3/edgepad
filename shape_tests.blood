@@ -1,0 +1,83 @@
+namespace edgepad.shape
+
+fn known() -> Vec<Template> {
+    let all: Vec<Template> = []
+    for name in ["circle", "tick", "z", "square", "caret", "up", "right"] {
+        if builtin(name) is .Some(t) { all.push(t.clone()) }
+    }
+    all
+}
+
+fn name_of(stroke: [Pt]) -> str {
+    match recognize(stroke, known()) { .Some(m) => m.name.clone(), .None => "none" }
+}
+
+/// Points along straight lines between corners, each nudged by up to `wobble` mm.
+fn draw(corners: [Pt], wobble: f64) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    let n: u64 = 7
+    for c in 1..corners.len() {
+        for i in 0..20 {
+            n = (n * 1103 + 377) % 1009
+            let t = i.to_f64() / 20.0
+            let off = (n.to_f64() / 1009.0 - 0.5) * 2.0 * wobble
+            out.push(Pt { x: corners[c - 1].x + t * (corners[c].x - corners[c - 1].x) + off, y: corners[c - 1].y + t * (corners[c].y - corners[c - 1].y) - off })
+        }
+    }
+    out
+}
+
+fn arc(cx: f64, cy: f64, rx: f64, ry: f64, from_turn: f64, turns: f64) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    for i in 0..=60 {
+        let a = (from_turn + turns * i.to_f64() / 60.0) * 2.0 * std.f64.PI
+        out.push(Pt { x: cx + rx * std.f64.cos(a), y: cy + ry * std.f64.sin(a) })
+    }
+    out
+}
+
+test "circles from any start, in either direction, a bit squashed or not quite closed" {
+    assert name_of(arc(60.0, 40.0, 18.0, 18.0, 0.0, 1.0)) == "circle"
+    assert name_of(arc(60.0, 40.0, 18.0, 18.0, 0.4, 0.0 - 1.0)) == "circle"
+    assert name_of(arc(60.0, 40.0, 20.0, 15.0, 0.75, 1.0)) == "circle"
+    assert name_of(arc(60.0, 40.0, 18.0, 18.0, 0.7, 0.9)) == "circle"
+    assert name_of(arc(60.0, 40.0, 18.0, 18.0, 0.7, 1.1)) == "circle"
+}
+
+test "ticks, a z and a square drawn by hand" {
+    assert name_of(draw([Pt { x: 40.0, y: 40.0 }, Pt { x: 50.0, y: 52.0 }, Pt { x: 72.0, y: 24.0 }], 1.0)) == "tick"
+    assert name_of(draw([Pt { x: 72.0, y: 24.0 }, Pt { x: 50.0, y: 52.0 }, Pt { x: 42.0, y: 42.0 }], 0.6)) == "tick"
+    assert name_of(draw([Pt { x: 40.0, y: 20.0 }, Pt { x: 70.0, y: 21.0 }, Pt { x: 41.0, y: 50.0 }, Pt { x: 72.0, y: 49.0 }], 1.0)) == "z"
+    assert name_of(draw([Pt { x: 40.0, y: 20.0 }, Pt { x: 70.0, y: 20.0 }, Pt { x: 70.0, y: 50.0 }, Pt { x: 40.0, y: 50.0 }, Pt { x: 40.0, y: 20.0 }], 0.8)) == "square"
+}
+
+test "a swipe has a direction" {
+    assert name_of(draw([Pt { x: 60.0, y: 60.0 }, Pt { x: 61.0, y: 20.0 }], 0.4)) == "up"
+    assert name_of(draw([Pt { x: 60.0, y: 20.0 }, Pt { x: 61.0, y: 60.0 }], 0.4)) == "none"
+    assert name_of(draw([Pt { x: 30.0, y: 40.0 }, Pt { x: 90.0, y: 42.0 }], 0.4)) == "right"
+}
+
+test "a scribble is nothing" {
+    let zigzag = [Pt { x: 30.0, y: 20.0 }, Pt { x: 40.0, y: 60.0 }, Pt { x: 50.0, y: 20.0 }, Pt { x: 60.0, y: 60.0 }, Pt { x: 70.0, y: 20.0 }, Pt { x: 80.0, y: 60.0 }]
+    assert name_of(draw(zigzag, 0.5)) == "none"
+    assert name_of([]) == "none"
+    assert name_of([Pt { x: 1.0, y: 1.0 }, Pt { x: 1.0, y: 1.0 }]) == "none"
+}
+
+test "a learned shape is found again at another size and place" {
+    let corners = [Pt { x: 0.0, y: 0.0 }, Pt { x: 0.0, y: 30.0 }, Pt { x: 20.0, y: 30.0 }]
+    let shapes = known()
+    shapes.push(learned("ell", draw(corners, 0.5)))
+    let again = draw([Pt { x: 50.0, y: 10.0 }, Pt { x: 51.0, y: 60.0 }, Pt { x: 86.0, y: 59.0 }], 0.8)
+    let found = recognize(again, shapes)
+    assert found is .Some(m) && m.name == "ell"
+}
+
+test "learned shapes survive being saved" {
+    let saved = [learned("ell", draw([p(0.0, 0.0), p(0.0, 30.0), p(20.0, 30.0)], 0.5)), learned("ring", arc(0.0, 0.0, 9.0, 9.0, 0.0, 1.0))]
+    let text = encode(saved)
+    let back = decode("$text\nbroken 1,2 x\n")
+    assert back.len() == 2
+    assert back[0].name == "ell" && !back[0].closed && back[1].closed
+    assert score(back[0].points, saved[0]) < 0.001
+}

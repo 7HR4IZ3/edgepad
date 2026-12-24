@@ -1,0 +1,4 @@
+# Lets the person at this computer use the touchpad directly and create the virtual touchpad that
+# hands two-finger gestures back. The keyboard is not included.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"
+SUBSYSTEM=="misc", KERNEL=="uinput", OPTIONS+="static_node=uinput", TAG+="uaccess"

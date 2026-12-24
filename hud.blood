@@ -1,0 +1,526 @@
+/// Draws the overlay as SVG, which `svg` turns into pixels. Sizes are in logical pixels.
+///
+/// It is one dark panel with one accent colour. As a pad, it mirrors the touchpad: the zone in use
+/// lights up, the others step back, and the middle says what is happening. When the key is let go,
+/// the panel shrinks to a capsule with the result.
+namespace edgepad.hud
+
+pub const WIDTH: f64 = 640.0
+pub const HEIGHT: f64 = 420.0
+
+const PAD_W: f64 = 600.0
+const PAD_H: f64 = 372.0
+const PAD_BOTTOM: f64 = 404.0
+const CAPSULE_H: f64 = 56.0
+
+const PANEL: str = "#0b0c10"
+const WHITE: str = "#ffffff"
+
+/// What just happened.
+pub enum Pill {
+    None,
+    Volume,
+    Brightness,
+    /// `count` steps in a row in the same direction.
+    Step { zone: edgepad.engine.Zone, up: bool, count: u64 },
+    /// `shape` is the name of the shape that was drawn.
+    Note { good: bool, icon: Option<edgepad.config.Icon>, shape: str, text: str },
+}
+
+pub struct Status {
+    /// 0 to 1.
+    pub volume: f64 = 0.0
+    pub muted: bool = false
+    pub brightness: f64 = 0.0
+    pub pill: Pill = .None
+    /// The key is held, so the pad is live.
+    pub held: bool = false
+    /// How far the finger has moved along a `Steps` edge, in millimetres.
+    pub dial: f64 = 0.0
+    /// What to show in the middle of an unused pad instead of the known shapes.
+    pub prompt: str = ""
+    pub accent: str = "#adc6ff"
+}
+
+fn index(z: edgepad.engine.Zone) -> u64 { match z { .Top => 0, .Left => 1, .Right => 2, .Bottom => 3, .Middle => 4 } }
+
+/// Values that glide to where they should be, so that nothing jumps.
+@derive(Copy) pub struct Motion {
+    /// 0 is the capsule, 1 is the pad.
+    pad: f64 = 0.0
+    /// How lit each zone is, by `index`.
+    focus: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    /// Where the highlight in the top row is, in buttons, and how visible it is.
+    hover: f64 = 0.0
+    lit: f64 = 0.0
+    capsule: f64 = 0.0
+}
+
+/// Moves `x` towards `goal`. Returns the new value.
+fn glide(x: f64, goal: f64, share: f64) -> f64 {
+    if std.f64.abs(goal - x) < 0.004 { goal } else { x + (goal - x) * share }
+}
+
+fn wants_pad(c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status) -> bool {
+    let busy = match e.mode { .Press | .Draw => true, _ => false }
+    st.held && (c.hud == .Pad || (c.hud == .Minimal && busy))
+}
+
+/// The state to appear in: the pad grows the last bit to its size.
+pub fn Motion.start(c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status) -> Motion {
+    Motion { pad: if wants_pad(c, e, st) { 0.9 } else { 0.0 }, capsule: capsule_width(c, st) }
+}
+
+/// Moves everything on by `ms`. Returns whether it is still moving.
+pub fn Motion.step(mut m: Motion, c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status, ms: f64) -> bool {
+    let share = 1.0 - std.f64.exp(0.0 - ms / 45.0)
+    let before = m
+    m.pad = glide(m.pad, if wants_pad(c, e, st) { 1.0 } else { 0.0 }, share)
+    let on = active(e)
+    for i in 0..5u64 { m.focus[i] = glide(m.focus[i], if on is .Some(z) && index(z) == i { 1.0 } else { 0.0 }, share) }
+    if e.hover is .Some(i) {
+        // The highlight appears where the finger is and slides from there.
+        m.hover = if m.lit < 0.05 { i.to_f64() } else { glide(m.hover, i.to_f64(), share) }
+    }
+    m.lit = glide(m.lit, if e.hover.is_some() { 1.0 } else { 0.0 }, share)
+    m.capsule = if m.pad > 0.95 { capsule_width(c, st) } else { glide(m.capsule, capsule_width(c, st), share) }
+    let moving = m.pad != before.pad || m.hover != before.hover || m.lit != before.lit || m.capsule != before.capsule
+    for i in 0..5u64 { moving = moving || m.focus[i] != before.focus[i] }
+    moving
+}
+
+fn num(mut b: std.bytes.Bytes, x: f64) {
+    let tenths = std.f64.round(x * 100.0).to_i64()
+    if tenths < 0 { b.push_byte('-') }
+    let n = std.num.max(tenths, 0 - tenths).to_u64()
+    b.push_u64(n / 100)
+    if n % 100 != 0 {
+        b.push_byte('.')
+        b.push_u64(n % 100 / 10)
+        b.push_u64(n % 10)
+    }
+}
+
+/// Writes ` name="value"`.
+fn attr(mut b: std.bytes.Bytes, name: str, value: f64) {
+    b.push_str(" $name=\"")
+    num(mut b, value)
+    b.push_str("\"")
+}
+
+@derive(Copy) struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+fn rect(mut b: std.bytes.Bytes, r: Rect, radius: f64, paint: str) {
+    b.push_str("<rect")
+    attr(mut b, "x", r.x)
+    attr(mut b, "y", r.y)
+    attr(mut b, "width", std.f64.max(r.w, 0.0))
+    attr(mut b, "height", std.f64.max(r.h, 0.0))
+    attr(mut b, "rx", std.f64.min(radius, std.f64.min(r.w, r.h) / 2.0))
+    b.push_str(" $paint/>")
+}
+
+fn circle(mut b: std.bytes.Bytes, x: f64, y: f64, r: f64, paint: str) {
+    b.push_str("<circle")
+    attr(mut b, "cx", x)
+    attr(mut b, "cy", y)
+    attr(mut b, "r", r)
+    b.push_str(" $paint/>")
+}
+
+/// The index of a character in the outline table. Anything but ASCII shows as `?`, at 31.
+fn glyph(c: u32) -> u64 { if c >= 32 && c < 127 { (c - 32).to_u64() } else { 31 } }
+
+pub fn text_width(s: str, size: f64) -> f64 {
+    let units: u64 = 0
+    for c in s.chars() { units += edgepad.glyphs.ADVANCE[glyph(c)].to_u64() }
+    units.to_f64() * size / edgepad.glyphs.UNITS
+}
+
+/// `s`, shortened with dots until it fits.
+pub fn fit(s: str, size: f64, room: f64) -> str {
+    if text_width(s, size) <= room { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        if text_width("$out..", size) + edgepad.glyphs.ADVANCE[glyph(c)].to_f64() * size / edgepad.glyphs.UNITS > room { break }
+        out.push_char(c)
+    }
+    out.push("..")
+    out
+}
+
+/// Text with its baseline at `y`. `align` is 0 for left of `x`, 0.5 for centred, 1 for right. `bold`
+/// thickens the outlines, in thousandths of the size.
+fn text(mut b: std.bytes.Bytes, s: str, x: f64, y: f64, size: f64, align: f64, color: str, opacity: f64, bold: f64) {
+    let scale = size / edgepad.glyphs.UNITS
+    let at = x - text_width(s, size) * align
+    b.push_str("<g fill=\"$color\"")
+    attr(mut b, "fill-opacity", opacity)
+    if bold > 0.0 {
+        b.push_str(" stroke=\"$color\"")
+        attr(mut b, "stroke-opacity", opacity)
+        attr(mut b, "stroke-width", bold / 1000.0 * edgepad.glyphs.UNITS)
+    }
+    b.push_str(">")
+    for c in s.chars() {
+        let g = glyph(c)
+        if edgepad.glyphs.OUTLINE[g].len() > 0 {
+            b.push_str("<path transform=\"translate(")
+            num(mut b, at)
+            b.push_byte(' ')
+            num(mut b, y)
+            b.push_str(") scale(${scale})\" d=\"")
+            b.push_str(edgepad.glyphs.OUTLINE[g])
+            b.push_str("\"/>")
+        }
+        at += edgepad.glyphs.ADVANCE[g].to_f64() * scale
+    }
+    b.push_str("</g>")
+}
+
+/// Icon outlines in a 24 by 24 box. Closed shapes that should be solid say `fill`.
+pub fn icon_body(i: edgepad.config.Icon) -> str {
+    match i {
+        .Volume => "<path d=\"M4 9.5H7.5L12 5.5V18.5L7.5 14.5H4Z\" fill=\"#fff\"/><path d=\"M15.5 9Q17.5 12 15.5 15M18.5 6.5Q22 12 18.5 17.5\"/>"
+        .Mute => "<path d=\"M4 9.5H7.5L12 5.5V18.5L7.5 14.5H4Z\" fill=\"#fff\"/><path d=\"M16 9.5L21 14.5M21 9.5L16 14.5\"/>"
+        .Sun => "<circle cx=\"12\" cy=\"12\" r=\"4\" fill=\"#fff\"/><path d=\"M12 2.5V4.5M12 19.5V21.5M2.5 12H4.5M19.5 12H21.5M5.3 5.3L6.7 6.7M17.3 17.3L18.7 18.7M5.3 18.7L6.7 17.3M17.3 6.7L18.7 5.3\"/>"
+        .Back => "<path d=\"M11.5 6.5L4 12L11.5 17.5ZM20 6.5L12.5 12L20 17.5Z\" fill=\"#fff\"/>"
+        .Forward => "<path d=\"M12.5 6.5L20 12L12.5 17.5ZM4 6.5L11.5 12L4 17.5Z\" fill=\"#fff\"/>"
+        .Play => "<path d=\"M4 6L12.5 12L4 18Z\" fill=\"#fff\"/><path d=\"M16 6.5V17.5M20.5 6.5V17.5\"/>"
+        .Note => "<path d=\"M5 4H19V15L14 20H5ZM19 15H14V20M8.5 8.5H15.5M8.5 12H13\"/>"
+        .Camera => "<path d=\"M4 8.5V4H8.5M15.5 4H20V8.5M20 15.5V20H15.5M8.5 20H4V15.5\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>"
+        .Desktop => "<path d=\"M3.5 5H20.5V16H3.5ZM8.5 20H15.5M12 16V20\"/>"
+        .Windows => "<path d=\"M4 4H10.5V10.5H4ZM13.5 4H20V10.5H13.5ZM4 13.5H10.5V20H4ZM13.5 13.5H20V20H13.5Z\"/>"
+        .Star => "<path d=\"M12 3.5L14.6 9L20.5 9.8L16.2 13.9L17.3 19.8L12 17L6.7 19.8L7.8 13.9L3.5 9.8L9.4 9Z\"/>"
+        .Left => "<path d=\"M14.5 6L8.5 12L14.5 18\"/>"
+        .Right => "<path d=\"M9.5 6L15.5 12L9.5 18\"/>"
+        .Terminal => "<path d=\"M5 7L10 12L5 17M12.5 17H19\"/>"
+        .Folder => "<path d=\"M3.5 6H9.5L11.5 8.5H20.5V18.5H3.5Z\"/>"
+        .Lock => "<path d=\"M6 11H18V20H6ZM8.5 11V8Q8.5 4 12 4Q15.5 4 15.5 8V11\"/>"
+        .Previous => "<path d=\"M19 6L9 12L19 18Z\" fill=\"#fff\"/><path d=\"M5.5 6V18\"/>"
+        .Next => "<path d=\"M5 6L15 12L5 18Z\" fill=\"#fff\"/><path d=\"M18.5 6V18\"/>"
+        .Stop => "<path d=\"M6.5 6.5H17.5V17.5H6.5Z\" fill=\"#fff\"/>"
+        .Mic => "<path d=\"M12 3.5Q9 3.5 9 6.5V11Q9 14 12 14Q15 14 15 11V6.5Q15 3.5 12 3.5Z\" fill=\"#fff\"/><path d=\"M5.5 11Q5.5 17.5 12 17.5Q18.5 17.5 18.5 11M12 17.5V21\"/>"
+        .Search => "<circle cx=\"10.5\" cy=\"10.5\" r=\"6\"/><path d=\"M15 15L20.5 20.5\"/>"
+        .Close => "<path d=\"M6 6L18 18M18 6L6 18\"/>"
+        .Expand => "<path d=\"M14 4H20V10M20 4L14 10M10 20H4V14M4 20L10 14\"/>"
+        .Globe => "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M3.5 12H20.5M12 3.5Q7 8 7 12Q7 16 12 20.5Q17 16 17 12Q17 8 12 3.5\"/>"
+    }
+}
+
+/// An icon centred on a point.
+fn icon(mut b: std.bytes.Bytes, i: edgepad.config.Icon, x: f64, y: f64, size: f64, color: str, opacity: f64) {
+    if opacity < 0.01 { return }
+    b.push_str("<g transform=\"translate(")
+    num(mut b, x - size / 2.0)
+    b.push_byte(' ')
+    num(mut b, y - size / 2.0)
+    b.push_str(") scale(")
+    num(mut b, size / 24.0)
+    b.push_str(")\" fill=\"none\" stroke=\"$color\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+    attr(mut b, "stroke-opacity", opacity)
+    attr(mut b, "fill-opacity", opacity)
+    b.push_str(">")
+    b.push_str(std.text.replace(icon_body(i), "#fff", color))
+    b.push_str("</g>")
+}
+
+fn paint(color: str, opacity: f64) -> str { "fill=\"$color\" fill-opacity=\"${std.f64.round(opacity * 1000.0) / 1000.0}\"" }
+
+/// Black or white, whichever is readable on `accent`, a colour like `#adc6ff`.
+pub fn ink(accent: str) -> str {
+    let light = 0.0
+    let part: [f64; 3] = [0.299, 0.587, 0.114]
+    for i in 0..3u64 {
+        let at = 1 + i * 2
+        if accent.len() == 7 { light += (std.num.parse_u64_radix(accent[at..at + 2], 16) ?? 255).to_f64() * part[i] }
+    }
+    if light > 140.0 || accent.len() != 7 { PANEL.clone() } else { WHITE.clone() }
+}
+
+/// The active zone, if a finger is using one.
+fn active(e: edgepad.engine.Engine) -> Option<edgepad.engine.Zone> {
+    match e.mode {
+        .Slide(z) => .Some(z)
+        .Press => .Some(.Top)
+        .Draw => .Some(.Middle)
+        .Idle | .Pass | .Spent => .None
+    }
+}
+
+/// How visible a zone is while others are in use.
+fn presence(m: Motion, zone: u64) -> f64 {
+    let other = 0.0
+    for i in 0..5u64 { if i != zone { other = std.f64.max(other, m.focus[i]) } }
+    1.0 - 0.68 * other
+}
+
+fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// A level that fills up from one end: the bottom, or the left when `flat`. Its icon sits in the fill.
+fn level(mut b: std.bytes.Bytes, r: Rect, flat: bool, i: edgepad.config.Icon, value: f64, lit: f64, seen: f64, accent: str) {
+    let thick = std.f64.min(r.w, r.h)
+    let long = std.f64.max(r.w, r.h)
+    let full = mix(thick, long, std.num.clamp(value, 0.0, 1.0))
+    let fill = if flat { Rect { w: full, ..r } } else { Rect { y: r.y + r.h - full, h: full, ..r } }
+    rect(mut b, r, thick / 2.0, paint(WHITE, 0.09 * seen))
+    if lit < 1.0 { rect(mut b, fill, thick / 2.0, paint(WHITE, 0.2 * seen * (1.0 - lit))) }
+    if lit > 0.0 { rect(mut b, fill, thick / 2.0, paint(accent, lit)) }
+    let x = if flat { r.x + thick / 2.0 } else { r.x + r.w / 2.0 }
+    let y = if flat { r.y + r.h / 2.0 } else { r.y + r.h - thick / 2.0 }
+    icon(mut b, i, x, y, 20.0, WHITE, seen * (1.0 - lit))
+    icon(mut b, i, x, y, 20.0, ink(accent), lit)
+}
+
+/// A ruler that moves with the finger, with an icon at each end. `finger` is where on it the finger is.
+fn dial(mut b: std.bytes.Bytes, r: Rect, flat: bool, s: edgepad.config.Slider, moved: f64, finger: f64, lit: f64, seen: f64, accent: str) {
+    let start = if flat { r.x } else { r.y }
+    let long = if flat { r.w } else { r.h }
+    let mid = if flat { r.y + r.h / 2.0 } else { r.x + r.w / 2.0 }
+    // Up is more, and more is at the top.
+    let (low, high) = if flat { (s.down_icon, s.up_icon) } else { (s.up_icon, s.down_icon) }
+    let ends = [(start + 18.0, low), (start + long - 18.0, high)]
+    for end in ends {
+        if flat { icon(mut b, end.1, end.0, mid, 20.0, WHITE, 0.85 * seen) } else { icon(mut b, end.1, mid, end.0, 20.0, WHITE, 0.85 * seen) }
+    }
+    let gap = 9.0
+    let from = start + 44.0
+    let room = long - 88.0
+    let first = std.f64.floor((from - moved) / gap) + 1.0
+    let n = first
+    while n * gap + moved < from + room {
+        let at = n * gap + moved
+        let edge = std.f64.min(std.f64.min(at - from, from + room - at) / 60.0, 1.0)
+        let near = std.f64.exp(0.0 - std.f64.pow((at - finger) / 30.0, 2.0)) * lit
+        let size = (if n.to_i64() % 5 == 0 { 13.0 } else { 7.0 }) + near * 17.0
+        let bar = if flat { Rect { x: at - 1.0, y: mid - size / 2.0, w: 2.0, h: size } } else { Rect { x: mid - size / 2.0, y: at - 1.0, w: size, h: 2.0 } }
+        rect(mut b, bar, 1.0, if near > 0.12 { paint(accent, mix(0.4, 1.0, near) * edge) } else { paint(WHITE, 0.34 * seen * edge) })
+        n += 1.0
+    }
+}
+
+fn level_icon(kind: edgepad.config.SliderKind, st: Status) -> edgepad.config.Icon {
+    if kind == .Brightness { .Sun } else if st.muted { .Mute } else { .Volume }
+}
+
+fn level_value(kind: edgepad.config.SliderKind, st: Status) -> f64 {
+    if kind == .Brightness { st.brightness } else if st.muted { 0.0 } else { st.volume }
+}
+
+/// The edge `zone` in its part `r` of the pad. `finger` is where on it a finger would be.
+fn edge(mut b: std.bytes.Bytes, r: Rect, s: edgepad.config.Slider, zone: edgepad.engine.Zone, st: Status, m: Motion, finger: f64, k: f64) {
+    let flat = zone == .Bottom
+    let lit = m.focus[index(zone)]
+    let seen = presence(m, index(zone))
+    // It swells a little under the finger.
+    let thick = 34.0 + 6.0 * lit
+    let bar = if flat { Rect { y: r.y + (r.h - thick) / 2.0, h: thick, ..r } } else { Rect { x: r.x + (r.w - thick) / 2.0, w: thick, ..r } }
+    match s.kind {
+        .Volume | .Brightness => level(mut b, bar, flat, level_icon(s.kind, st), level_value(s.kind, st), lit, seen, st.accent)
+        .Steps => {
+            rect(mut b, bar, thick / 2.0, paint(WHITE, mix(0.05 * seen, 0.1, lit)))
+            let moved = if lit > 0.0 { st.dial * k * (if flat { 1.0 } else { -1.0 }) } else { 0.0 }
+            dial(mut b, bar, flat, s, moved, finger, lit, seen, st.accent)
+        }
+        .Off => {}
+    }
+}
+
+fn stroke_path(mut b: std.bytes.Bytes, trail: [edgepad.shape.Pt], ox: f64, oy: f64, k: f64, style: str) {
+    if trail.len() < 2 { return }
+    b.push_str("<path fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\" $style d=\"M")
+    for i in 0..trail.len() {
+        if i > 0 { b.push_byte('L') }
+        num(mut b, ox + trail[i].x * k)
+        b.push_byte(' ')
+        num(mut b, oy + trail[i].y * k)
+    }
+    b.push_str("\"/>")
+}
+
+/// The shape called `name`, centred on a point. Returns whether there is one.
+fn sketch(mut b: std.bytes.Bytes, shapes: [edgepad.shape.Template], name: str, x: f64, y: f64, size: f64, width: f64, color: str, opacity: f64) -> bool {
+    for t in shapes {
+        if t.name != name || t.points.len() == 0 { continue }
+        let lo = t.points[0]
+        let hi = t.points[0]
+        for p in t.points {
+            lo = edgepad.shape.Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+            hi = edgepad.shape.Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+        }
+        stroke_path(mut b, t.points, x - (lo.x + hi.x) / 2.0 * size, y - (lo.y + hi.y) / 2.0 * size, size, "stroke=\"$color\" stroke-opacity=\"$opacity\" stroke-width=\"$width\"")
+        return true
+    }
+    false
+}
+
+/// A symbol over a name, in the middle of the pad.
+fn headline(mut b: std.bytes.Bytes, i: edgepad.config.Icon, words: str, x: f64, y: f64, accent: str) {
+    icon(mut b, i, x, y - 22.0, 44.0, accent, 1.0)
+    text(mut b, fit(words, 24.0, 420.0), x, y + 36.0, 24.0, 0.5, WHITE, 1.0, 26.0)
+}
+
+fn amount(mut b: std.bytes.Bytes, value: f64, words: str, x: f64, y: f64) {
+    let digits = "${std.f64.round(value * 100.0).to_i64()}"
+    let w = text_width(digits, 84.0)
+    text(mut b, digits, x, y + 16.0, 84.0, 0.5, WHITE, 1.0, 14.0)
+    text(mut b, "%", x + w / 2.0 + 1.0, y + 16.0, 28.0, 0.0, WHITE, 0.5, 0.0)
+    text(mut b, words, x, y + 48.0, 16.0, 0.5, WHITE, 0.6, 0.0)
+}
+
+/// The middle of the pad when nobody draws on it.
+fn middle(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status, shapes: [edgepad.shape.Template], x: f64, y: f64) {
+    if e.hover is .Some(i) {
+        headline(mut b, c.buttons[i].icon, c.buttons[i].label, x, y, st.accent)
+        return
+    }
+    match st.pill {
+        .Volume => amount(mut b, level_value(.Volume, st), if st.muted { "Muted" } else { "Volume" }, x, y)
+        .Brightness => amount(mut b, st.brightness, "Brightness", x, y)
+        .Step { zone, up, count } => {
+            let s = match zone { .Left => c.left, .Right => c.right, _ => c.bottom }
+            headline(mut b, if up { s.up_icon } else { s.down_icon }, if up { s.up_label } else { s.down_label }, x, y, st.accent)
+            if count > 1 { text(mut b, "${count}x", x, y + 62.0, 16.0, 0.5, WHITE, 0.6, 0.0) }
+        }
+        .Note { good, icon: i, shape: name, text: words } => {
+            if i is .Some(picture) { headline(mut b, picture, words, x, y, st.accent) }
+            else {
+                let known = sketch(mut b, shapes, name, x, y - 26.0, 58.0, 5.0, st.accent, 1.0)
+                let low = if known { 40.0 } else { 8.0 }
+                text(mut b, fit(words, 24.0, 420.0), x, y + low, 24.0, 0.5, WHITE, if good { 1.0 } else { 0.6 }, 26.0)
+            }
+        }
+        .None => {
+            if active(e).is_some() { return }
+            if !st.prompt.is_empty() {
+                text(mut b, fit(st.prompt, 24.0, 440.0), x, y + 8.0, 24.0, 0.5, WHITE, 0.9, 26.0)
+                return
+            }
+            // A reminder of the shapes, as many as fit.
+            let n = std.num.min(c.gestures.len(), 4)
+            for i in 0..n {
+                let at = x + (i.to_f64() - (n.to_f64() - 1.0) / 2.0) * 112.0
+                let _ = sketch(mut b, shapes, c.gestures[i].shape, at, y - 16.0, 34.0, 3.0, WHITE, 0.42)
+                text(mut b, fit(c.gestures[i].label, 13.0, 104.0), at, y + 28.0, 13.0, 0.5, WHITE, 0.5, 0.0)
+            }
+        }
+    }
+}
+
+fn buttons(mut b: std.bytes.Bytes, c: edgepad.config.Config, r: Rect, st: Status, m: Motion) {
+    let each = r.w / c.buttons.len().to_f64()
+    let seen = presence(m, 0)
+    if m.lit > 0.0 {
+        rect(mut b, Rect { x: r.x + each * m.hover + 5.0, y: r.y + 5.0, w: each - 10.0, h: r.h - 4.0 }, 24.0, paint(st.accent, m.lit))
+    }
+    for i in 0..c.buttons.len() {
+        let x = r.x + each * (i.to_f64() + 0.5)
+        let hot = m.lit * std.num.clamp(1.0 - std.f64.abs(m.hover - i.to_f64()) * 2.0, 0.0, 1.0)
+        let calm = 1.0 - m.focus[0] * 0.35
+        let color = if hot > 0.5 { ink(st.accent) } else { WHITE.clone() }
+        icon(mut b, c.buttons[i].icon, x, r.y + 25.0, 22.0, color, if hot > 0.5 { 1.0 } else { 0.95 * seen * calm })
+        text(mut b, fit(c.buttons[i].label, 12.0, each - 14.0), x, r.y + 51.0, 12.0, 0.5, color, if hot > 0.5 { 0.9 } else { 0.62 * seen * calm }, 12.0)
+    }
+}
+
+fn pad(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status, m: Motion, shapes: [edgepad.shape.Template], r: Rect, k: f64) {
+    let l = e.layout
+    let top = l.top * k
+    let foot = r.y + r.h
+    let f = e.finger ?? edgepad.engine.Touch { x: l.w / 2.0, y: l.h / 2.0 }
+    let fx = r.x + f.x * k
+    let fy = r.y + f.y * k
+    if l.buttons > 0 { buttons(mut b, c, Rect { h: top, ..r }, st, m) }
+    let side_y = r.y + std.f64.max(top + 10.0, 14.0)
+    let left = Rect { x: r.x + 4.0, y: side_y, w: l.left * k, h: foot - 14.0 - side_y }
+    edge(mut b, left, c.left, .Left, st, m, fy, k)
+    edge(mut b, Rect { x: r.x + r.w - l.right * k - 4.0, w: l.right * k, ..left }, c.right, .Right, st, m, fy, k)
+    let x0 = r.x + std.f64.max(l.left * k + 8.0, 14.0)
+    let x1 = r.x + r.w - std.f64.max(l.right * k + 8.0, 14.0)
+    edge(mut b, Rect { x: x0, y: foot - l.bottom * k - 1.0, w: x1 - x0, h: l.bottom * k }, c.bottom, .Bottom, st, m, fx, k)
+    if e.mode == .Draw {
+        stroke_path(mut b, e.trail, r.x, r.y, k, "stroke=\"${st.accent}\" stroke-opacity=\"0.16\" stroke-width=\"20\"")
+        stroke_path(mut b, e.trail, r.x, r.y, k, "stroke=\"${st.accent}\" stroke-width=\"6\"")
+        circle(mut b, fx, fy, 8.0, paint(WHITE, 1.0))
+    } else {
+        middle(mut b, c, e, st, shapes, (x0 + x1) / 2.0, (r.y + top + foot - l.bottom * k) / 2.0)
+    }
+}
+
+const LEAD: f64 = 44.0
+
+fn capsule_width(c: edgepad.config.Config, st: Status) -> f64 {
+    match st.pill {
+        .None => 200.0
+        .Volume | .Brightness => 320.0
+        .Step { zone, up, count } => {
+            let s = match zone { .Left => c.left, .Right => c.right, _ => c.bottom }
+            LEAD + 46.0 + text_width(fit(if up { s.up_label } else { s.down_label }, 17.0, 380.0), 17.0) + (if count > 1 { 14.0 + text_width("${count}x", 15.0) } else { 0.0 })
+        }
+        .Note { text: words, .. } => LEAD + 46.0 + text_width(fit(words, 17.0, 380.0), 17.0)
+    }
+}
+
+/// What just happened, in one line. `r` is the inside of the capsule.
+fn capsule(mut b: std.bytes.Bytes, c: edgepad.config.Config, st: Status, shapes: [edgepad.shape.Template], r: Rect) {
+    let y = r.y + r.h / 2.0
+    let x = r.x + LEAD / 2.0
+    let words = r.x + LEAD + 14.0
+    match st.pill {
+        .None => {}
+        .Volume | .Brightness => {
+            let kind: edgepad.config.SliderKind = if st.pill is .Volume { .Volume } else { .Brightness }
+            let v = level_value(kind, st)
+            level(mut b, r, true, level_icon(kind, st), v, 1.0, 1.0, st.accent)
+            text(mut b, "${std.f64.round(v * 100.0).to_i64()}", r.x + r.w - 18.0, y + 6.0, 17.0, 1.0, if v > 0.88 { ink(st.accent) } else { WHITE.clone() }, 1.0, 20.0)
+        }
+        .Step { zone, up, count } => {
+            let s = match zone { .Left => c.left, .Right => c.right, _ => c.bottom }
+            let label = fit(if up { s.up_label } else { s.down_label }, 17.0, 380.0)
+            circle(mut b, x, y, LEAD / 2.0, paint(st.accent, 1.0))
+            icon(mut b, if up { s.up_icon } else { s.down_icon }, x, y, 22.0, ink(st.accent), 1.0)
+            text(mut b, label, words, y + 6.0, 17.0, 0.0, WHITE, 1.0, 20.0)
+            if count > 1 { text(mut b, "${count}x", words + text_width(label, 17.0) + 14.0, y + 6.0, 15.0, 0.0, WHITE, 0.55, 0.0) }
+        }
+        .Note { good, icon: i, shape: name, text: label } => {
+            circle(mut b, x, y, LEAD / 2.0, if good { paint(st.accent, 1.0) } else { paint(WHITE, 0.14) })
+            if i is .Some(picture) { icon(mut b, picture, x, y, 22.0, ink(st.accent), 1.0) }
+            else if !sketch(mut b, shapes, name, x, y, 19.0, 2.4, ink(st.accent), 1.0) { icon(mut b, if good { .Star } else { .Close }, x, y, 20.0, if good { ink(st.accent) } else { WHITE.clone() }, 1.0) }
+            text(mut b, fit(label, 17.0, 380.0), words, y + 6.0, 17.0, 0.0, WHITE, 1.0, 20.0)
+        }
+    }
+}
+
+/// Opens a group that is `opacity` visible. Returns whether it is worth drawing.
+fn group(mut b: std.bytes.Bytes, opacity: f64) -> bool {
+    if opacity <= 0.0 { return false }
+    b.push_str("<g")
+    if opacity < 1.0 { attr(mut b, "opacity", opacity) }
+    b.push_str(">")
+    true
+}
+
+/// Writes the whole picture into `b`, replacing what was there. `shapes` are the known shapes.
+pub fn draw(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status, m: Motion, shapes: [edgepad.shape.Template]) {
+    b.clear()
+    b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 420\">")
+    if wants_pad(c, e, st) || !(st.pill is .None) {
+        let k = std.f64.min(PAD_W / e.layout.w, PAD_H / e.layout.h)
+        let w = e.layout.w * k
+        let h = e.layout.h * k
+        let whole = Rect { x: (WIDTH - w) / 2.0, y: PAD_BOTTOM - h, w, h }
+        let small = Rect { x: (WIDTH - m.capsule) / 2.0, y: PAD_BOTTOM - CAPSULE_H, w: m.capsule, h: CAPSULE_H }
+        let t = m.pad
+        let r = Rect { x: mix(small.x, whole.x, t), y: mix(small.y, whole.y, t), w: mix(small.w, whole.w, t), h: mix(small.h, whole.h, t) }
+        rect(mut b, r, 30.0, "fill=\"$PANEL\" fill-opacity=\"0.84\" stroke=\"#fff\" stroke-opacity=\"0.1\" stroke-width=\"1\"")
+        if group(mut b, std.num.clamp((t - 0.6) / 0.35, 0.0, 1.0)) {
+            pad(mut b, c, e, st, m, shapes, whole, k)
+            b.push_str("</g>")
+        }
+        if group(mut b, std.num.clamp(1.0 - t * 2.5, 0.0, 1.0)) {
+            capsule(mut b, c, st, shapes, Rect { x: small.x + 6.0, y: small.y + 6.0, w: small.w - 12.0, h: LEAD })
+            b.push_str("</g>")
+        }
+    }
+    b.push_str("</svg>")
+}

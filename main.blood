@@ -1,0 +1,663 @@
+/// edgepad: hold a key and the touchpad becomes a control pad.
+namespace edgepad
+
+const USAGE: str = """
+usage: edgepad [COMMAND]
+
+  (none)        run in the foreground
+  settings      open the settings window
+  on            turn edgepad on, now and at every login
+  off           turn edgepad off until it is turned on again
+  toggle        turn it off if it is running, or else on
+  status        print "on" or "off"
+  restart       start edgepad in the background, or start it again, unless it is turned off
+  stop          stop the running edgepad, but start it again at the next login
+  check         check the settings and the access to the touchpad
+  learn NAME    teach edgepad a shape by drawing it three times
+  demo          show the overlay with a simulated finger, without running anything
+  describe      print the settings and what they can be set to, as JSON
+  save          check the settings on standard input, then make them the settings
+"""
+
+const HOLD_LIMIT_MS: i64 = 20000
+const FADE_MS: i64 = 110
+const NOTE_MS: i64 = 1100
+const EXAMPLES: u64 = 3
+
+@derive(Show) struct Failure { message: str }
+
+/// A setting that is changed by a command, one at a time, always ending on the newest value.
+@derive(Copy) struct Setter { pid: i32 = 0, want: Option<i64> = .None }
+
+struct App {
+    config: edgepad.config.Config
+    engine: edgepad.engine.Engine
+    wl: edgepad.wl.Client
+    templates: Vec<edgepad.shape.Template>
+    status: edgepad.hud.Status
+    motion: edgepad.hud.Motion = edgepad.hud.Motion {}
+    /// The last picture wasn't where everything should end up.
+    moving: bool = false
+    volume: Setter = Setter {}
+    light: Setter = Setter {}
+    light_name: str
+    /// Movement along a `Steps` edge that hasn't made a full step yet.
+    steps: f64 = 0.0
+    held_at: i64 = 0
+    /// The pad was touched since the key went down.
+    used: bool = false
+    touched: i64 = 0
+    pill_until: i64 = 0
+    alpha: u32 = 0
+    painted_at: i64 = 0
+    dirty: bool = true
+    /// Run no commands.
+    dry: bool = false
+    learning: Option<str> = .None
+    examples: Vec<edgepad.shape.Template>
+    doc: std.bytes.Bytes
+    ctx: svg.Context
+    canvas: svg.Canvas
+}
+
+fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(d) && !d.is_empty() { return "$d/edgepad" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    "$home/.config/edgepad"
+}
+
+fn runtime_dir() -> str needs { std.sys.Env } { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" }
+
+fn load_config() -> edgepad.config.Config needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let dir = config_dir()
+    let path = "$dir/config.toml"
+    if !(std.sys.Fs.exists(path) ?? false) {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail Failure { message: "can't create $dir: $e" } }
+        let text = edgepad.config.render(defaults()?)
+        std.sys.write_text(path, text) catch { e => fail Failure { message: "can't write $path: $e" } }
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Failure { message: "can't read $path" } }
+    edgepad.config.parse(text) catch { e => fail Failure { message: "$path: ${e.message}" } }
+}
+
+/// The main colour of Ambxst's theme, which follows the wallpaper.
+fn theme_accent() -> str needs { std.sys.Env, std.sys.Fs } {
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.cache"
+    let text = std.sys.Fs.read_text("$cache/ambxst/colors.json") ?? "{}"
+    let found = try { std.json.Cursor.new(std.bytes.of_str(text)).str_or("primary", "")? } catch { _ => "" }
+    if edgepad.config.is_color(found) { found } else { "#adc6ff" }
+}
+
+fn defaults() -> edgepad.config.Config fails { Failure } {
+    edgepad.config.parse(edgepad.config.DEFAULT) catch { e => fail Failure { message: e.message.clone() } }
+}
+
+fn learned() -> Vec<edgepad.shape.Template> needs { std.sys.Env, std.sys.Fs } {
+    edgepad.shape.decode(std.sys.Fs.read_text("${config_dir()}/shapes.txt") ?? "")
+}
+
+/// The learned and built-in templates for every shape in the settings.
+fn load_templates(c: edgepad.config.Config) -> Vec<edgepad.shape.Template> needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let saved = learned()
+    let out: Vec<edgepad.shape.Template> = []
+    for g in c.gestures {
+        let before = out.len()
+        for t in saved { if t.name == g.shape { out.push(t.clone()) } }
+        if out.len() == before {
+            let .Some(t) = edgepad.shape.builtin(g.shape) else {
+                fail Failure { message: "edgepad doesn't know the shape ${g.shape}. Teach it with: edgepad learn ${g.shape}" }
+            }
+            out.push(t)
+        }
+    }
+    out
+}
+
+fn width(s: edgepad.config.Slider, edge: f64) -> f64 { if s.kind == .Off { 0.0 } else { edge } }
+
+fn layout_of(c: edgepad.config.Config, w: f64, h: f64) -> edgepad.engine.Layout {
+    // On a small touchpad the edges must leave room to draw.
+    let edge = std.f64.min(c.edge_mm, std.f64.min(w, h) / 4.0)
+    edgepad.engine.Layout {
+        w, h
+        top: if c.buttons.len() > 0 { edge } else { 0.0 }
+        left: width(c.left, edge)
+        right: width(c.right, edge)
+        bottom: width(c.bottom, edge)
+        buttons: c.buttons.len()
+    }
+}
+
+fn connect() -> edgepad.wl.Client needs { Sys, std.sys.Env } fails { Failure } {
+    let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    let path = if name.starts_with("/") { name } else { "${runtime_dir()}/$name" }
+    edgepad.wl.Client.connect(path, edgepad.hud.WIDTH.to_u32(), edgepad.hud.HEIGHT.to_u32()) catch {
+        e => fail Failure { message: "can't use the Wayland compositor at $path: $e" }
+    }
+}
+
+fn new_app(move config: edgepad.config.Config, move templates: Vec<edgepad.shape.Template>, w: f64, h: f64) -> App needs { Sys, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let light_name = ""
+    for e in std.sys.Fs.list("/sys/class/backlight") ?? [] { light_name = e.name.clone() }
+    let canvas = svg.canvas_try_new(1, 1) catch { _ => fail Failure { message: "out of memory" } }
+    App {
+        engine: edgepad.engine.Engine.new(layout_of(config, w, h))
+        wl: connect()?
+        config, templates, light_name, canvas
+        status: edgepad.hud.Status {}
+        examples: []
+        doc: std.bytes.Bytes.new()
+        ctx: svg.svg_context_new()
+    }
+}
+
+fn capture(cmd: str) -> str needs { Sys } {
+    let out: [u8; 256] = [0; 256]
+    let n = Sys.capture(std.bytes.of_str(cmd), mut out)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+/// Reads `Volume: 0.58 [MUTED]`.
+fn parse_volume(text: str) -> Option<(f64, bool)> {
+    let words = text.trim().split(" ")
+    if words.len() < 2 { return .None }
+    let v = std.num.parse_f64(words[1]) ?? return .None
+    .Some((v, text.contains("[MUTED]")))
+}
+
+fn uses(c: edgepad.config.Config, kind: edgepad.config.SliderKind) -> bool {
+    c.left.kind == kind || c.right.kind == kind || c.bottom.kind == kind
+}
+
+fn App.read_levels(mut a: App) needs { Sys, std.sys.Fs } {
+    if a.dry { return }
+    if uses(a.config, .Volume) {
+        if parse_volume(capture("wpctl get-volume @DEFAULT_AUDIO_SINK@")) is .Some(v) {
+            a.status.volume = v.0
+            a.status.muted = v.1
+        }
+    }
+    if uses(a.config, .Brightness) && !a.light_name.is_empty() {
+        let dir = "/sys/class/backlight/${a.light_name}"
+        let now = std.num.parse_u64((std.sys.Fs.read_text("$dir/brightness") ?? "").trim()) ?? 0
+        let top = std.num.parse_u64((std.sys.Fs.read_text("$dir/max_brightness") ?? "").trim()) ?? 0
+        if top > 0 { a.status.brightness = now.to_f64() / top.to_f64() }
+    }
+}
+
+fn App.run(a: App, cmd: str) needs { Sys } { if !a.dry { let _ = Sys.spawn(std.bytes.of_str(cmd), 1) } }
+
+/// `shape` is the shape that was drawn, or empty.
+fn App.note(mut a: App, good: bool, icon: Option<edgepad.config.Icon>, shape: str, text: str, now: i64) {
+    a.status.pill = .Note { good, icon, shape: shape.clone(), text: text.clone() }
+    a.pill_until = now + NOTE_MS
+}
+
+fn Setter.pump(mut s: Setter, command: i64 -> str) needs { Sys } {
+    if s.pid > 0 {
+        if Sys.running(s.pid) != 0 { return }
+        s.pid = 0
+    }
+    if s.want is .Some(v) {
+        s.want = .None
+        s.pid = std.num.max(Sys.spawn(std.bytes.of_str(command(v)), 0), 0)
+    }
+}
+
+fn App.pump(mut a: App) needs { Sys } {
+    a.volume.pump { v => "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; wpctl set-volume @DEFAULT_AUDIO_SINK@ $v%" }
+    let name = a.light_name.clone()
+    a.light.pump { v => "brightnessctl -q -c backlight -d '$name' set $v%" }
+}
+
+fn App.slide(mut a: App, zone: edgepad.engine.Zone, mm: f64, now: i64) needs { Sys } {
+    let s = match zone { .Left => a.config.left, .Right => a.config.right, _ => a.config.bottom }
+    let kind = s.kind
+    let step = s.step_mm
+    let part = mm / a.config.travel_mm
+    match kind {
+        .Volume => {
+            // Sliding down leaves a muted sound muted.
+            if part > 0.0 { a.status.muted = false }
+            let old = std.f64.round(a.status.volume * 100.0)
+            a.status.volume = std.num.clamp(a.status.volume + part, 0.0, 1.0)
+            let new = std.f64.round(a.status.volume * 100.0)
+            if new != old && !a.dry && !a.status.muted { a.volume.want = .Some(new.to_i64()) }
+            a.status.pill = .Volume
+        }
+        .Brightness => {
+            let old = std.f64.round(a.status.brightness * 100.0)
+            // 0% turns some screens off, so stop at 1%.
+            a.status.brightness = std.num.clamp(a.status.brightness + part, 0.01, 1.0)
+            let new = std.f64.round(a.status.brightness * 100.0)
+            if new != old && !a.dry && !a.light_name.is_empty() { a.light.want = .Some(new.to_i64()) }
+            a.status.pill = .Brightness
+        }
+        .Steps => {
+            a.steps += mm
+            a.status.dial += mm
+            while std.f64.abs(a.steps) >= step {
+                let up = a.steps > 0.0
+                a.steps += if up { 0.0 - step } else { step }
+                let cmd = match zone {
+                    .Left => if up { a.config.left.up.clone() } else { a.config.left.down.clone() }
+                    .Right => if up { a.config.right.up.clone() } else { a.config.right.down.clone() }
+                    _ => if up { a.config.bottom.up.clone() } else { a.config.bottom.down.clone() }
+                }
+                a.run(cmd)
+                let before: u64 = match a.status.pill { .Step { zone: z, up: u, count } => if z == zone && u == up { count } else { 0 }, _ => 0 }
+                a.status.pill = .Step { zone, up, count: before + 1 }
+            }
+        }
+        .Off => {}
+    }
+    a.pill_until = now + NOTE_MS
+}
+
+fn App.drawn(mut a: App, now: i64) needs { Sys } {
+    if a.learning is .Some(name) {
+        let n = name.clone()
+        a.examples.push(edgepad.shape.learned(n, a.engine.trail))
+        let done = a.examples.len()
+        a.templates = [edgepad.shape.learned(n, a.engine.trail)]
+        a.status.prompt = "Draw $n again: $done of $EXAMPLES"
+        a.note(true, .None, n, if done < EXAMPLES { a.status.prompt.clone() } else { "Learned $n" }, now)
+        return
+    }
+    let .Some(m) = edgepad.shape.recognize(a.engine.trail, a.templates) else {
+        a.note(false, .None, "", "No match", now)
+        return
+    }
+    for i in 0..a.config.gestures.len() {
+        if a.config.gestures[i].shape != m.name { continue }
+        let cmd = a.config.gestures[i].run.clone()
+        let label = a.config.gestures[i].label.clone()
+        a.run(cmd)
+        a.note(true, .None, m.name, label, now)
+        return
+    }
+}
+
+/// Handles what the engine reports, except `Tap` and `Pass*`, which belong to the touchpad.
+fn App.handle(mut a: App, ev: edgepad.engine.Event, now: i64) needs { Sys } {
+    a.dirty = true
+    match ev {
+        .SlideStart(zone) => {
+            a.steps = 0.0
+            a.status.dial = 0.0
+            let s = match zone { .Left => a.config.left.kind, .Right => a.config.right.kind, _ => a.config.bottom.kind }
+            a.status.pill = match s { .Volume => .Volume, .Brightness => .Brightness, .Steps | .Off => .None }
+            a.pill_until = now + NOTE_MS
+        }
+        .SlideMove { zone, mm } => a.slide(zone, mm, now)
+        .Run(i) => {
+            let cmd = a.config.buttons[i].run.clone()
+            let label = a.config.buttons[i].label.clone()
+            if a.config.buttons[i].icon == .Mute { a.status.muted = !a.status.muted }
+            a.run(cmd)
+            a.note(true, .Some(a.config.buttons[i].icon), "", label, now)
+        }
+        .Drawn => a.drawn(now)
+        .Hover(_) | .SlideEnd(_) | .Tap(_) | .PassStart | .PassEnd => {}
+    }
+}
+
+/// Shows, fades, redraws or hides the overlay as needed.
+fn App.paint(mut a: App, now: i64) needs { Sys } fails { edgepad.wl.Error } {
+    if a.pill_until != 0 && now >= a.pill_until && a.engine.mode == .Idle {
+        a.pill_until = 0
+        a.status.pill = .None
+        a.dirty = true
+    }
+    let shown = a.config.hud != .Off && ((a.status.held && (now - a.held_at >= a.config.show_after_ms.to_i64() || a.engine.mode != .Idle)) || a.pill_until != 0)
+    if shown && !a.wl.visible() {
+        a.wl.show(a.config.margin.to_u32())?
+        a.alpha = 0
+        a.painted_at = now
+        a.motion = edgepad.hud.Motion.start(a.config, a.engine, a.status)
+        a.dirty = true
+    }
+    if !a.wl.visible() { return }
+    let goal: u32 = if shown { 256 } else { 0 }
+    let fading = a.alpha != goal
+    if !shown && (a.alpha == 0 || a.wl.stalled(now)) {
+        a.wl.hide()
+        a.wl.send()?
+        return
+    }
+    if (!a.dirty && !fading && !a.moving) || !a.wl.ready() { return }
+    let ms = std.num.clamp(now - a.painted_at, 1, FADE_MS)
+    let step = (ms * 256 / FADE_MS).to_u32()
+    a.painted_at = now
+    if fading { a.alpha = if shown { std.num.min(a.alpha + step, 256) } else { a.alpha - std.num.min(step, a.alpha) } }
+    let (w, h) = a.wl.pixels()
+    if shown && a.motion.step(a.config, a.engine, a.status, ms.to_f64()) { a.dirty = true; a.moving = true } else { a.moving = false }
+    // The last picture stays while fading out, instead of the pad vanishing at once.
+    if (a.dirty && shown) || a.canvas.width != w || a.canvas.height != h {
+        if a.canvas.width != w || a.canvas.height != h {
+            a.canvas = svg.canvas_try_new(w, h) catch { _ => return }
+        }
+        edgepad.hud.draw(mut a.doc, a.config, a.engine, a.status, a.motion, a.templates)
+        let vp = svg.probe_svg_viewport(a.doc.view_of(), w, h) catch { _ => return }
+        svg.canvas_clear(mut a.canvas, 0)
+        svg.render_svg_into(a.doc.view_of(), vp, 0, false, mut a.canvas, mut a.ctx)
+    }
+    a.dirty = false
+    a.wl.present(a.canvas.pixels, w, h, a.alpha)?
+}
+
+fn App.hold(mut a: App, down: bool, now: i64) needs { Sys, std.sys.Env, std.sys.Fs } {
+    if a.status.held == down { return }
+    a.status.held = down
+    a.dirty = true
+    if down {
+        a.held_at = now
+        a.used = false
+        a.touched = now
+        a.read_levels()
+        a.status.accent = if a.config.accent.is_empty() { theme_accent() } else { a.config.accent.clone() }
+    }
+}
+
+/// Milliseconds until something needs doing without an event, or -1 for never.
+fn App.timeout(a: App, waiting_to_grab: bool) -> i32 {
+    let fading = a.wl.visible() && a.alpha != (if a.status.held || a.pill_until != 0 { 256u32 } else { 0u32 })
+    if waiting_to_grab || ((fading || a.moving) && a.wl.ready()) || a.volume.pid > 0 || a.light.pid > 0 { return 8 }
+    if a.status.held || a.wl.visible() || a.pill_until != 0 { return 30 }
+    -1
+}
+
+/// The main loop. Returns when learning is done, and fails when the compositor goes away.
+fn App.serve(mut a: App, mut pad: edgepad.pad.Pad) needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { edgepad.wl.Error } {
+    let lost = false
+    while true {
+        let want_grab = a.status.held && !pad.grabbed && !lost
+        let ready = Sys.poll([a.wl.fd, if pad.grabbed { pad.fd } else { -1 }], a.timeout(want_grab))
+        let now = Sys.now_ms()
+        for e in a.wl.dispatch()? { a.hold(e == .Pressed, now) }
+        try {
+            if lost && a.status.held {
+                // The driver came back under a new name, or hasn't yet: look again on each press.
+                pad = edgepad.pad.Pad.open("")?
+                lost = false
+            }
+            if !lost { a.fingers(mut pad, ready & 2 != 0, now)? }
+        } catch { e => {
+            if !lost {
+                std.sys.Stdio.eprintln("edgepad: lost the touchpad: $e")
+                pad.close()
+                let _ = a.engine.step([], false, false, now)
+            }
+            lost = true
+        } }
+        // The release can get lost, as when the screen locks. Never keep the touchpad for that.
+        if a.status.held && a.engine.mode == .Idle && now - a.touched > HOLD_LIMIT_MS { a.hold(false, now) }
+        a.pump()
+        a.paint(now)?
+        if a.learning.is_some() && a.examples.len() >= EXAMPLES && !a.wl.visible() { return }
+    }
+}
+
+fn App.fingers(mut a: App, mut pad: edgepad.pad.Pad, readable: bool, now: i64) needs { Sys } fails { edgepad.pad.Error } {
+    if a.status.held && !pad.grabbed { let _ = pad.grab()? }
+    if !pad.grabbed { return }
+    if readable {
+        for f in pad.read()? {
+            a.touched = now
+            if !a.used && f.touches.len() > 0 {
+                a.used = true
+                if !a.config.on_use.is_empty() { a.run(a.config.on_use) }
+            }
+            let passing = a.engine.mode == .Pass
+            for ev in a.engine.step(f.touches, a.status.held, f.clicked, now) {
+                match ev {
+                    .PassStart => pad.hand_over()
+                    .Tap(t) => pad.tap(t)
+                    _ => {}
+                }
+                a.handle(ev, now)
+            }
+            if passing { pad.forward(f.raw) }
+            if a.engine.finger.is_some() { a.dirty = true }
+        }
+    } else if !a.status.held && a.engine.mode != .Idle && a.engine.mode != .Pass && a.engine.mode != .Spent {
+        // The key came up while the finger rests: cancel now, not at the next movement.
+        if a.engine.finger is .Some(t) { for ev in a.engine.step([t], false, false, now) { a.handle(ev, now) } }
+    }
+    if !a.status.held && a.engine.mode == .Idle { pad.release() }
+}
+
+/// A finger moving from one point to another.
+@derive(Copy) struct Leg { x0: f64, y0: f64, x1: f64, y1: f64, ms: i64 }
+
+/// Plays the video's gestures into the overlay. Touches no hardware and runs no commands.
+fn App.demo(mut a: App) needs { Sys, std.sys.Env, std.sys.Fs } fails { edgepad.wl.Error } {
+    a.dry = true
+    a.status.volume = 0.4
+    a.status.brightness = 0.3
+    let legs = [
+        Leg { x0: 125.0, y0: 60.0, x1: 125.0, y1: 35.0, ms: 1300 }
+        Leg { x0: 5.0, y0: 65.0, x1: 5.0, y1: 35.0, ms: 1300 }
+        Leg { x0: 12.0, y0: 6.0, x1: 66.0, y1: 6.0, ms: 1300 }
+        Leg { x0: 45.0, y0: 72.0, x1: 90.0, y1: 72.0, ms: 1300 }
+        // The circle: its end point isn't used.
+        Leg { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, ms: 1300 }
+    ]
+    let start = Sys.now_ms() + 700
+    a.hold(true, start - 700)
+    let leg: u64 = 0
+    let leg_at = start
+    while true {
+        let now = Sys.now_ms()
+        for _ in a.wl.dispatch()? {}
+        if leg < legs.len() && now >= leg_at {
+            let l = legs[leg]
+            let t = std.f64.min((now - leg_at).to_f64() / l.ms.to_f64(), 1.0)
+            let turn = t * 2.0 * std.f64.PI - 1.57
+            let at = if leg == 4 {
+                edgepad.engine.Touch { x: 65.0 + 17.0 * std.f64.cos(turn), y: 39.0 + 17.0 * std.f64.sin(turn) }
+            } else {
+                edgepad.engine.Touch { x: l.x0 + (l.x1 - l.x0) * t, y: l.y0 + (l.y1 - l.y0) * t }
+            }
+            let done = now - leg_at >= l.ms
+            let touches: Vec<edgepad.engine.Touch> = if done { [] } else { [at] }
+            for ev in a.engine.step(touches, true, false, now) { a.handle(ev, now) }
+            a.dirty = true
+            if done {
+                leg += 1
+                leg_at = now + 700
+            }
+        }
+        if leg == legs.len() && now >= leg_at { a.hold(false, now) }
+        a.paint(now)?
+        if !a.status.held && !a.wl.visible() { return }
+        let _ = Sys.poll([a.wl.fd], 8)
+    }
+}
+
+fn open_pad() -> edgepad.pad.Pad needs { Sys, std.sys.Env, std.sys.Fs } fails { Failure } {
+    // Only for trying another touchpad.
+    let path = std.sys.Env.var("EDGEPAD_DEVICE") ?? ""
+    edgepad.pad.Pad.open(path) catch {
+        edgepad.pad.Error.NoAccess(what) => fail Failure { message: "no permission to use $what. Install the system rule with: ./install.sh" }
+        edgepad.pad.Error.NotFound => fail Failure { message: "found no multitouch touchpad" }
+        edgepad.pad.Error.Gone => fail Failure { message: "the touchpad stopped answering" }
+    }
+}
+
+fn lock_path() -> str needs { std.sys.Env } { "${runtime_dir()}/edgepad.lock" }
+
+fn stop() -> bool needs { Sys, std.sys.Env } fails { Failure } {
+    let r = Sys.stop_owner(std.bytes.of_str(lock_path()))
+    if r < 0 { fail Failure { message: "the running edgepad doesn't stop" } }
+    r > 0
+}
+
+fn lock() needs { Sys, std.sys.Env } fails { Failure } {
+    if Sys.lock(std.bytes.of_str(lock_path())) < 0 { fail Failure { message: "edgepad is already running. Use: edgepad restart" } }
+}
+
+fn self_path() -> str needs { Sys } fails { Failure } {
+    let buf: [u8; 1024] = [0; 1024]
+    let n = Sys.self_path(mut buf)
+    if n <= 0 { fail Failure { message: "can't find the edgepad program" } }
+    let path = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { _ => fail Failure { message: "the path to edgepad isn't UTF-8" } }
+    path
+}
+
+fn running() -> bool needs { Sys, std.sys.Env } { Sys.has_owner(std.bytes.of_str(lock_path())) > 0 }
+
+/// Exists while edgepad is turned off. Kept apart from the settings, which the window rewrites.
+fn off_path() -> str needs { std.sys.Env } { "${config_dir()}/off" }
+
+fn is_off() -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.exists(off_path()) ?? false }
+
+/// Has Hyprland start it. A child of ours would end with the app or terminal session it was started from.
+fn start_in_background() needs { Sys, std.sys.Env } fails { Failure } {
+    let path = self_path()?
+    let _ = Sys.spawn(std.bytes.of_str("hyprctl eval \"hl.exec_cmd([[exec '$path']])\" | grep -qx ok || exec '$path' 2>/dev/null"), 1)
+    // It takes the lock first and can still fail after that, so wait until it has held it for a while.
+    let held: u32 = 0
+    for _ in 0..60 {
+        let _ = Sys.poll([], 50)
+        held = if running() { held + 1 } else { 0 }
+        if held == 6 { return }
+    }
+    fail Failure { message: "edgepad doesn't start. To see why, run: edgepad" }
+}
+
+/// Starts edgepad, or starts it again. Refuses bad settings before stopping what works.
+fn restart() needs { Sys, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let _ = load_templates(load_config()?)?
+    let _ = stop()?
+    if !is_off() { start_in_background()? }
+}
+
+fn turn(on: bool) needs { Sys, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let path = off_path()
+    if on {
+        if is_off() { std.sys.Fs.remove(path) catch { e => fail Failure { message: "can't remove $path: $e" } } }
+        restart()?
+    } else {
+        let _ = load_config()?
+        std.sys.write_text(path, "") catch { e => fail Failure { message: "can't write $path: $e" } }
+        let _ = stop()?
+    }
+}
+
+/// The window is QML, in `settings/`. It talks to edgepad through `describe`, `save` and `learn`.
+fn settings() needs { Sys, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let _ = load_config()?
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/share"
+    let qml = "$data/edgepad/settings/shell.qml"
+    if !(std.sys.Fs.exists(qml) ?? false) { fail Failure { message: "$qml is missing. Install it with: ./install.sh" } }
+    let path = self_path()?
+    let _ = Sys.spawn(std.bytes.of_str("EDGEPAD='$path' exec qs --no-duplicate -p '$qml'"), 1)
+}
+
+fn describe() needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let config = load_config()?
+    let json = edgepad.describe.json(config, learned(), theme_accent(), running()) catch { e => fail Failure { message: e.msg.clone() } }
+    std.sys.Stdio.write_out(std.bytes.of_str(json)) catch { e => fail Failure { message: "can't print: $e" } }
+}
+
+fn save() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let input = std.sys.Stdio.read_all_bytes(1000000) catch { e => fail Failure { message: "can't read the settings: $e" } }
+    let config = edgepad.config.parse(input.into_str_lossy()) catch { e => fail Failure { message: e.message.clone() } }
+    let _ = load_templates(config)?
+    let path = "${config_dir()}/config.toml"
+    // Write a new file and then swap it in, so a full disk can't leave half the settings.
+    try {
+        std.sys.Fs.make_dir_all(config_dir())?
+        std.sys.write_text("$path.new", edgepad.config.render(config))?
+        if std.sys.Fs.exists(path)? { std.sys.Fs.rename(path, "$path.bak")? }
+        std.sys.Fs.rename("$path.new", path)?
+    } catch { e => fail Failure { message: "can't write $path: $e" } }
+}
+
+fn run() needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let config = load_config()?
+    let templates = load_templates(config)?
+    lock()?
+    let pad = open_pad()?
+    let (w, h) = pad.size()
+    let app = new_app(config, templates, w, h)?
+    app.serve(mut pad) catch { e => fail Failure { message: "the compositor connection ended: $e" } }
+}
+
+fn learn(name: str) needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    if name.is_empty() || name.contains(" ") || name.contains("\n") { fail Failure { message: "a shape's name is one word" } }
+    let config = load_config()?
+    let was_running = stop()?
+    lock()?
+    let pad = open_pad()?
+    let (w, h) = pad.size()
+    let app = new_app(config, [], w, h)?
+    app.learning = .Some(name.clone())
+    app.status.prompt = "Draw $name"
+    std.sys.Stdio.eprintln("Hold the key and draw $name in the middle of the touchpad, $EXAMPLES times.")
+    app.serve(mut pad) catch { e => fail Failure { message: "the compositor connection ended: $e" } }
+    let path = "${config_dir()}/shapes.txt"
+    let all = edgepad.shape.decode(std.sys.Fs.read_text(path) ?? "").filter { t => t.name != name }
+    for t in app.examples { all.push(t.clone()) }
+    std.sys.write_text(path, edgepad.shape.encode(all)) catch { e => fail Failure { message: "can't write $path: $e" } }
+    std.sys.Stdio.eprintln("Learned $name. Use it in ${config_dir()}/config.toml:\n\n[[shape]]\nshape = \"$name\"\nlabel = \"...\"\nrun = \"...\"\n\nThen: edgepad restart")
+    if was_running { std.sys.Stdio.eprintln("edgepad was running, so start it again with: edgepad restart") }
+}
+
+fn demo() needs { Sys, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let config = defaults()?
+    let templates = load_templates(config)?
+    let app = new_app(config, templates, 130.0, 78.0)?
+    app.demo() catch { e => fail Failure { message: "the compositor connection ended: $e" } }
+}
+
+fn check() needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let config = load_config()?
+    let templates = load_templates(config)?
+    std.sys.Stdio.eprintln("settings: ok (${config.buttons.len()} buttons, ${config.gestures.len()} shapes, ${templates.len()} templates)")
+    let pad = open_pad()?
+    let (w, h) = pad.size()
+    std.sys.Stdio.eprintln("touchpad: ok (${w.to_i64()} x ${h.to_i64()} mm)")
+    pad.close()
+    let wl = connect()?
+    std.sys.Stdio.eprintln("compositor: ok")
+    let _ = Sys.close(wl.fd)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sys } {
+        let args = std.os.args()
+        let cmd = if args.len() > 0 { args[0].clone() } else { "" }
+        try {
+            match cmd {
+                // Hyprland starts it like this at login.
+                "" => if is_off() { std.sys.Stdio.eprintln("edgepad is turned off. Turn it on with: edgepad on") } else { run()? }
+                "check" => check()?
+                "demo" => demo()?
+                "settings" => settings()?
+                "describe" => describe()?
+                "save" => save()?
+                "stop" => { let _ = stop()? }
+                "on" => turn(true)?
+                "off" => turn(false)?
+                "toggle" => turn(!running())?
+                "status" => std.sys.Stdio.write_out(std.bytes.of_str(if running() { "on\n" } else { "off\n" })) catch { e => fail Failure { message: "can't print: $e" } }
+                "restart" => {
+                    restart()?
+                    if is_off() { std.sys.Stdio.eprintln("edgepad is turned off. Turn it on with: edgepad on") }
+                }
+                "learn" => learn(if args.len() > 1 { args[1].clone() } else { "" })?
+                _ => {
+                    std.sys.Stdio.eprintln(USAGE.trim())
+                    return if cmd == "help" || cmd == "--help" || cmd == "-h" { 0 } else { 2 }
+                }
+            }
+            0
+        } catch { e => {
+            std.sys.Stdio.eprintln("edgepad: ${e.message}")
+            1
+        } }
+    }
+}

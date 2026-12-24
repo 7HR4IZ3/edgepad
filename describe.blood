@@ -1,0 +1,81 @@
+/// What the settings window shows: the settings, and everything they can be set to, as JSON.
+namespace edgepad.describe
+
+/// A ready-made command.
+@derive(std.Json) pub struct Action { pub group: str, pub label: str, pub icon: str, pub run: str }
+
+@derive(std.Json) struct SliderInfo { name: str, label: str, steps: bool, step_mm: f64 }
+@derive(std.Json) struct IconInfo { name: str, svg: str }
+@derive(std.Json) struct ShapeInfo { name: str, learned: bool, points: Vec<Vec<f64>> }
+
+fn dispatch(lua: str) -> str { "hyprctl dispatch 'hl.dsp.$lua'" }
+
+pub fn actions() -> Vec<Action> {
+    let out: Vec<Action> = []
+    let add = [
+        ("Media", "Play/Pause", "play", "playerctl play-pause")
+        ("Media", "Next", "next", "playerctl next")
+        ("Media", "Previous", "previous", "playerctl previous")
+        ("Media", "Stop", "stop", "playerctl stop")
+        ("Media", "Skip 10 s", "forward", "playerctl position 10+")
+        ("Media", "Back 10 s", "back", "playerctl position 10-")
+        ("Sound", "Mute", "mute", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle")
+        ("Sound", "Mute mic", "mic", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle")
+        ("Desktop", "All windows", "windows", "qs ipc -c window-overview call expose toggle windows11")
+        ("Desktop", "Desktop", "desktop", "if hyprctl activeworkspace | grep -q 'windows: 0$'; then ${dispatch("focus({ workspace = \"previous\" })")}; else ${dispatch("focus({ workspace = \"emptym\" })")}; fi")
+        ("Desktop", "Previous desktop", "left", dispatch("focus({ workspace = \"m-1\" })"))
+        ("Desktop", "Next desktop", "right", dispatch("focus({ workspace = \"m+1\" })"))
+        ("Desktop", "Full screen", "expand", dispatch("window.fullscreen()"))
+        ("Desktop", "Close window", "close", dispatch("window.close()"))
+        ("Tools", "Launcher", "search", "ambxst run launcher")
+        ("Tools", "Screenshot", "camera", "ambxst run screenshot")
+        ("Tools", "Notes", "note", "ambxst run notes")
+        ("Tools", "Clipboard", "folder", "ambxst run clipboard")
+        ("Tools", "Lock", "lock", "ambxst run lockscreen")
+        ("Tools", "Terminal", "terminal", "uwsm app -- ghostty")
+        ("Tools", "Browser", "globe", "uwsm app -- zen-browser")
+    ]
+    for a in add { out.push(Action { group: a.0.clone(), label: a.1.clone(), icon: a.2.clone(), run: a.3.clone() }) }
+    out
+}
+
+fn sliders() -> Vec<SliderInfo> {
+    let out: Vec<SliderInfo> = []
+    for name in edgepad.config.SLIDERS {
+        let .Some(s) = edgepad.config.slider(name) else { continue }
+        let label = match name {
+            "volume" => "Volume"
+            "brightness" => "Screen brightness"
+            "seek" => "Skip back and forward"
+            "tracks" => "Previous and next track"
+            "workspaces" => "Switch desktop"
+            "custom" => "Your own commands"
+            _ => "Nothing"
+        }
+        out.push(SliderInfo { name: name.clone(), label: label.clone(), steps: s.kind == .Steps, step_mm: s.step_mm })
+    }
+    out
+}
+
+fn shape_info(t: edgepad.shape.Template, learned: bool) -> ShapeInfo {
+    ShapeInfo { name: t.name.clone(), learned, points: [[p.x, p.y] for p in t.points] }
+}
+
+/// `learned` are the shapes from `shapes.txt`. One of them replaces a built-in one with its name.
+fn shapes(learned: [edgepad.shape.Template]) -> Vec<ShapeInfo> {
+    let out: Vec<ShapeInfo> = []
+    for t in learned { if !out.any({ s => s.name == t.name }) { out.push(shape_info(t, true)) } }
+    for name in edgepad.shape.BUILTIN {
+        if out.any({ s => s.name == name }) { continue }
+        if edgepad.shape.builtin(name) is .Some(t) { out.push(shape_info(t, false)) }
+    }
+    out
+}
+
+/// `config` has the same layout as the settings file. `theme` is the colour that "auto" stands for.
+/// `on` is whether edgepad is running.
+pub fn json(c: edgepad.config.Config, learned: [edgepad.shape.Template], theme: str, on: bool) -> str fails { toml.Error } {
+    let icons = [IconInfo { name: i.name(), svg: edgepad.hud.icon_body(i).clone() } for i in edgepad.config.ICONS]
+    let config = toml.encode_json(toml.parse(edgepad.config.render(c))?, false)
+    "{\"config\":$config,\"on\":$on,\"theme_accent\":${std.json.encode(theme.clone())},\"actions\":${std.json.encode(actions())},\"sliders\":${std.json.encode(sliders())},\"icons\":${std.json.encode(icons)},\"shapes\":${std.json.encode(shapes(learned))}}"
+}

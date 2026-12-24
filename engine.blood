@@ -1,0 +1,187 @@
+/// Turns finger positions into gestures. Pure: it does no I/O and gets the time from its caller.
+/// Positions are millimetres from the touchpad's top left corner.
+namespace edgepad.engine
+
+@derive(Copy, Eq, Show) pub enum Zone { Top, Left, Right, Bottom, Middle }
+
+/// One finger on the touchpad.
+@derive(Copy, Eq, Show) pub struct Touch { pub x: f64, pub y: f64, pub id: i32 = 0 }
+
+/// Where the zones are. A size of 0 turns that zone off.
+@derive(Copy) pub struct Layout {
+    pub w: f64
+    pub h: f64
+    pub top: f64
+    pub left: f64
+    pub right: f64
+    pub bottom: f64
+    pub buttons: u64
+}
+
+@derive(Copy, Eq, Show) pub enum Mode {
+    /// No finger is down.
+    Idle,
+    /// A finger moves along the left, right or bottom edge.
+    Slide(Zone),
+    /// A finger is on the top edge.
+    Press,
+    /// A finger draws in the middle.
+    Draw,
+    /// The touch belongs to the desktop, as with two fingers.
+    Pass,
+    /// Ignored until every finger is up.
+    Spent,
+}
+
+@derive(Copy, Eq, Show) pub enum Event {
+    SlideStart(Zone),
+    /// Movement since the last event in millimetres; up and right are positive.
+    SlideMove { zone: Zone, mm: f64 },
+    SlideEnd(Zone),
+    /// The button under the finger changed.
+    Hover(Option<u64>),
+    Run(u64),
+    /// The stroke in `Engine.trail` is finished.
+    Drawn,
+    /// A tap in the middle, which is the desktop's click.
+    Tap(Touch),
+    /// Hand this and every later frame to the desktop until `PassEnd`.
+    PassStart,
+    PassEnd,
+}
+
+pub struct Engine {
+    pub layout: Layout
+    pub mode: Mode = .Idle
+    pub trail: Vec<edgepad.shape.Pt>
+    pub finger: Option<Touch> = .None
+    pub hover: Option<u64> = .None
+    start: Touch = Touch { x: 0.0, y: 0.0 }
+    last: Touch = Touch { x: 0.0, y: 0.0 }
+    began_ms: i64 = 0
+}
+
+/// A second finger this soon after the first is a two-finger gesture, not a resting palm.
+const SECOND_FINGER_MS: i64 = 120
+const SECOND_FINGER_MM: f64 = 3.0
+const TAP_MS: i64 = 250
+const TAP_MM: f64 = 2.5
+/// Shorter strokes than this are a slip, not a shape.
+const SHAPE_MM: f64 = 12.0
+
+pub fn Engine.new(layout: Layout) -> Engine { Engine { layout, trail: [] } }
+
+/// The top edge reaches into both corners. The bottom edge lies between the side edges.
+pub fn Layout.zone(l: Layout, t: Touch) -> Zone {
+    if l.buttons > 0 && t.y < l.top { return .Top }
+    if t.x < l.left { return .Left }
+    if t.x > l.w - l.right { return .Right }
+    if t.y > l.h - l.bottom { return .Bottom }
+    .Middle
+}
+
+/// The button under a finger. Below the strip there's some slack, then none.
+pub fn Layout.button(l: Layout, t: Touch) -> Option<u64> {
+    if l.buttons == 0 || t.y > l.top * 1.8 { return .None }
+    let i = std.f64.max(t.x, 0.0) / l.w * l.buttons.to_f64()
+    .Some(std.num.min(i.to_u64(), l.buttons - 1))
+}
+
+fn moved(e: Engine) -> f64 { std.f64.hypot(e.last.x - e.start.x, e.last.y - e.start.y) }
+
+fn begin(mut e: Engine, t: Touch, now_ms: i64, mut out: Vec<Event>) {
+    e.start = t
+    e.last = t
+    e.began_ms = now_ms
+    e.trail.clear()
+    match e.layout.zone(t) {
+        .Top => {
+            e.mode = .Press
+            e.hover = e.layout.button(t)
+            out.push(.Hover(e.hover))
+        }
+        .Middle => {
+            e.mode = .Draw
+            e.trail.push(edgepad.shape.Pt { x: t.x, y: t.y })
+        }
+        zone => {
+            e.mode = .Slide(zone)
+            out.push(.SlideStart(zone))
+        }
+    }
+}
+
+fn follow(mut e: Engine, t: Touch, mut out: Vec<Event>) {
+    match e.mode {
+        .Slide(zone) => {
+            let mm = if zone == .Bottom { t.x - e.last.x } else { e.last.y - t.y }
+            if mm != 0.0 { out.push(.SlideMove { zone, mm }) }
+        }
+        .Press => {
+            let now = e.layout.button(t)
+            if now != e.hover {
+                e.hover = now
+                out.push(.Hover(now))
+            }
+        }
+        .Draw => if t.x != e.last.x || t.y != e.last.y { e.trail.push(edgepad.shape.Pt { x: t.x, y: t.y }) }
+        .Idle | .Pass | .Spent => {}
+    }
+    e.last = t
+}
+
+/// Ends the gesture. `finish` is false when the key was let go first, which cancels it.
+fn end(mut e: Engine, finish: bool, now_ms: i64, mut out: Vec<Event>) {
+    match e.mode {
+        .Slide(zone) => out.push(.SlideEnd(zone))
+        .Press => {
+            if finish { if e.hover is .Some(i) { out.push(.Run(i)) } }
+            e.hover = .None
+            out.push(.Hover(.None))
+        }
+        .Draw => {
+            let len = edgepad.shape.length(e.trail)
+            if finish && len >= SHAPE_MM { out.push(.Drawn) }
+            if finish && len < TAP_MM && now_ms - e.began_ms <= TAP_MS { out.push(.Tap(e.start)) }
+        }
+        .Pass => out.push(.PassEnd)
+        .Idle | .Spent => {}
+    }
+}
+
+/// Takes one frame: the fingers that are down, the longest first, whether the key is held, and whether the pad is
+/// pressed in.
+pub fn Engine.step(mut e: Engine, touches: [Touch], held: bool, clicked: bool, now_ms: i64) -> Vec<Event> {
+    let out: Vec<Event> = []
+    if touches.len() == 0 {
+        end(mut e, held, now_ms, mut out)
+        e.mode = .Idle
+        e.finger = .None
+        return out
+    }
+    let t = touches[0]
+    e.finger = .Some(t)
+    if e.mode == .Pass || e.mode == .Spent { return out }
+    // The finger that began this is up, but another one, such as a palm, is still down.
+    if e.mode != .Idle && t.id != e.last.id {
+        end(mut e, held, now_ms, mut out)
+        e.mode = .Spent
+        return out
+    }
+    if !held {
+        end(mut e, false, now_ms, mut out)
+        e.mode = .Spent
+        return out
+    }
+    let fresh = e.mode == .Idle || (now_ms - e.began_ms <= SECOND_FINGER_MS && moved(e) < SECOND_FINGER_MM)
+    let to_desktop = (touches.len() > 1 && fresh) || (clicked && (e.mode == .Draw || (e.mode == .Idle && e.layout.zone(t) == .Middle)))
+    if to_desktop {
+        end(mut e, false, now_ms, mut out)
+        e.trail.clear()
+        e.mode = .Pass
+        out.push(.PassStart)
+        return out
+    }
+    if e.mode == .Idle { begin(mut e, t, now_ms, mut out) } else { follow(mut e, t, mut out) }
+    out
+}
