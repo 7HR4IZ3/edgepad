@@ -261,6 +261,16 @@ Rectangle {
         }
     }
 
+    // One line in a list of choices.
+    component Option: Pushable {
+        id: option
+        property string icon
+        Layout.fillWidth: true
+        implicitHeight: icon ? 48 : 42
+        Picture { visible: option.icon; x: 16; anchors.verticalCenter: parent.verticalCenter; width: 20; height: 20; source: option.icon ? root.iconSvg(option.icon, option.ink) : "" }
+        Words { x: option.icon ? 52 : 16; anchors.verticalCenter: parent.verticalCenter; text: option.name; color: option.ink; font.weight: Font.Medium }
+    }
+
     // An icon over a name.
     component Tile: Pushable {
         id: tile
@@ -762,17 +772,13 @@ Rectangle {
         Title { text: ({ left: "Left edge", right: "Right edge", bottom: "Bottom edge" })[root.part] ?? ""; Layout.bottomMargin: 10 }
         Repeater {
             model: root.info.sliders
-            Pushable {
-                id: option
+            Option {
                 required property var modelData
-                Layout.fillWidth: true
-                implicitHeight: 48
                 objectName: "slider " + modelData.name
                 name: modelData.label
+                icon: root.sliderIcon(modelData.name)
                 chosen: root.item?.slider === modelData.name
                 onClicked: if (!chosen) root.setSlider(modelData.name)
-                Picture { x: 16; anchors.verticalCenter: parent.verticalCenter; width: 20; height: 20; source: root.iconSvg(root.sliderIcon(option.modelData.name), option.ink) }
-                Words { x: 52; anchors.verticalCenter: parent.verticalCenter; text: option.name; color: option.ink; font.weight: Font.Medium }
             }
         }
         NumberRow { visible: edgeForm.steps; name: "Finger movement for one step"; unit: "mm"; key: "step_mm"; from: 2; to: 40; stepSize: 1 }
@@ -795,11 +801,18 @@ Rectangle {
         spacing: 12
         Title { text: "General" }
         Caption { text: "While Alt is held, show"; Layout.topMargin: 6 }
-        Segments {
-            prefix: "hud"
-            options: [["pad", "The pad"], ["minimal", "Just the action"], ["off", "Nothing"]]
-            value: root.cfg?.hud ?? ""
-            onPicked: value => root.set("hud", value)
+        ColumnLayout {
+            spacing: 6
+            Repeater {
+                model: [["pad", "The whole pad"], ["minimal", "The pad for buttons and shapes only"], ["action", "Just the action"], ["off", "Nothing"]]
+                Option {
+                    required property var modelData
+                    objectName: "hud " + modelData[0]
+                    name: modelData[1]
+                    chosen: root.cfg?.hud === modelData[0]
+                    onClicked: root.set("hud", modelData[0])
+                }
+            }
         }
         Caption { text: "Colour"; Layout.topMargin: 8 }
         Row {

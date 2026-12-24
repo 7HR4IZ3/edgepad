@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -178,6 +179,28 @@ int edge_recv(int sock, uint8_t *buf, size_t len) {
     if (r == 0) return -EPIPE;
     if (r < 0) return errno == EAGAIN || errno == EINTR ? 0 : -errno;
     return (int)r;
+}
+
+/* A socket at `path` that gets one short message at a time. Replaces what is there. */
+int edge_listen(const uint8_t *path, size_t len) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (copy_str(a.sun_path, sizeof a.sun_path, path, len)) return -errno;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -errno;
+    unlink(a.sun_path);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || chmod(a.sun_path, 0600) < 0) { int e = errno; close(fd); return -e; }
+    return fd;
+}
+
+/* Sends one message to the socket at `path`. Fails if nobody listens there. */
+int edge_tell(const uint8_t *path, size_t len, const uint8_t *msg, size_t n) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (copy_str(a.sun_path, sizeof a.sun_path, path, len)) return -errno;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    int r = sendto(fd, msg, n, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr *)&a, sizeof a) < 0 ? -errno : 0;
+    close(fd);
+    return r;
 }
 
 static uint8_t *shm_map;

@@ -1,0 +1,27 @@
+{
+  "manifestVersion": 1,
+  "id": "edgepad.osd",
+  "name": "edgepad popup",
+  "version": "1.0.0",
+  "description": "While edgepad is running, it shows volume, microphone and brightness changes, and Ambxst's own popup stays hidden.",
+  "author": "7HR4IZ3",
+  "localization": {
+    "mode": "none"
+  },
+  "compatibility": {
+    "api": 1,
+    "ambxst": ">=1.4.0 <2.0.0",
+    "testedBaseCommits": [
+      "bbef2ed289b60f5730f3c3e04d6c72a610efae69"
+    ]
+  },
+  "permissions": [
+    "Runs ~/.local/bin/edgepad when the volume or brightness changes"
+  ],
+  "operations": [
+    {
+      "type": "patch",
+      "source": "patches/osd.patch"
+    }
+  ]
+}

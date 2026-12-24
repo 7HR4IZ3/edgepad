@@ -6,6 +6,9 @@ usage: edgepad [COMMAND]
 
   (none)        run in the foreground
   settings      open the settings window
+  show WHAT LEVEL [muted]
+                show a level from 0 to 1 that something else changed. WHAT is volume,
+                brightness or mic. Fails if edgepad isn't running or shows nothing
   on            turn edgepad on, now and at every login
   off           turn edgepad off until it is turned on again
   toggle        turn it off if it is running, or else on
@@ -22,6 +25,7 @@ usage: edgepad [COMMAND]
 const HOLD_LIMIT_MS: i64 = 20000
 const FADE_MS: i64 = 110
 const NOTE_MS: i64 = 1100
+const NEWS_MS: i64 = 1600
 const EXAMPLES: u64 = 3
 
 @derive(Show) struct Failure { message: str }
@@ -47,7 +51,15 @@ struct App {
     /// The pad was touched since the key went down.
     used: bool = false
     touched: i64 = 0
+    /// The volume and brightness have to be read again.
+    stale: bool = false
+    /// Where `edgepad show` sends to, or -1.
+    inbox: i32 = -1
+    /// When a finger last changed a level.
+    slid_at: i64 = -1000
     pill_until: i64 = 0
+    /// The overlay should be on screen. When not, it fades out.
+    shown: bool = false
     alpha: u32 = 0
     painted_at: i64 = 0
     dirty: bool = true
@@ -218,6 +230,7 @@ fn App.slide(mut a: App, zone: edgepad.engine.Zone, mm: f64, now: i64) needs { S
     let part = mm / a.config.travel_mm
     match kind {
         .Volume => {
+            a.slid_at = now
             // Sliding down leaves a muted sound muted.
             if part > 0.0 { a.status.muted = false }
             let old = std.f64.round(a.status.volume * 100.0)
@@ -227,6 +240,7 @@ fn App.slide(mut a: App, zone: edgepad.engine.Zone, mm: f64, now: i64) needs { S
             a.status.pill = .Volume
         }
         .Brightness => {
+            a.slid_at = now
             let old = std.f64.round(a.status.brightness * 100.0)
             // 0% turns some screens off, so stop at 1%.
             a.status.brightness = std.num.clamp(a.status.brightness + part, 0.01, 1.0)
@@ -265,18 +279,21 @@ fn App.drawn(mut a: App, now: i64) needs { Sys } {
         a.note(true, .None, n, if done < EXAMPLES { a.status.prompt.clone() } else { "Learned $n" }, now)
         return
     }
-    let .Some(m) = edgepad.shape.recognize(a.engine.trail, a.templates) else {
+    let .Some(i) = a.guess() else {
         a.note(false, .None, "", "No match", now)
         return
     }
-    for i in 0..a.config.gestures.len() {
-        if a.config.gestures[i].shape != m.name { continue }
-        let cmd = a.config.gestures[i].run.clone()
-        let label = a.config.gestures[i].label.clone()
-        a.run(cmd)
-        a.note(true, .None, m.name, label, now)
-        return
-    }
+    let g = a.config.gestures[i]
+    let (shape, label, cmd) = (g.shape.clone(), g.label.clone(), g.run.clone())
+    a.run(cmd)
+    a.note(true, .None, shape, label, now)
+}
+
+/// The shape in the settings that the stroke looks like so far.
+fn App.guess(a: App) -> Option<u64> {
+    let m = edgepad.shape.recognize(a.engine.trail, a.templates) ?? return .None
+    for i in 0..a.config.gestures.len() { if a.config.gestures[i].shape == m.name { return .Some(i) } }
+    .None
 }
 
 /// Handles what the engine reports, except `Tap` and `Pass*`, which belong to the touchpad.
@@ -310,7 +327,9 @@ fn App.paint(mut a: App, now: i64) needs { Sys } fails { edgepad.wl.Error } {
         a.status.pill = .None
         a.dirty = true
     }
-    let shown = a.config.hud != .Off && ((a.status.held && (now - a.held_at >= a.config.show_after_ms.to_i64() || a.engine.mode != .Idle)) || a.pill_until != 0)
+    let due = (a.status.held && (now - a.held_at >= a.config.show_after_ms.to_i64() || a.engine.mode != .Idle)) || a.pill_until != 0
+    let shown = a.config.hud != .Off && due && edgepad.hud.anything(a.config, a.engine, a.status)
+    a.shown = shown
     if shown && !a.wl.visible() {
         a.wl.show(a.config.margin.to_u32())?
         a.alpha = 0
@@ -355,14 +374,34 @@ fn App.hold(mut a: App, down: bool, now: i64) needs { Sys, std.sys.Env, std.sys.
         a.held_at = now
         a.used = false
         a.touched = now
-        a.read_levels()
-        a.status.accent = if a.config.accent.is_empty() { theme_accent() } else { a.config.accent.clone() }
+        a.stale = true
+        a.pick_accent()
+    }
+}
+
+fn App.pick_accent(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.status.accent = if a.config.accent.is_empty() { theme_accent() } else { a.config.accent.clone() }
+}
+
+/// Shows what `edgepad show` sent.
+fn App.read_inbox(mut a: App, now: i64) needs { Sys, std.sys.Env, std.sys.Fs } {
+    while true {
+        let chunk: [u8; 64] = [0; 64]
+        let n = Sys.recv(a.inbox, mut chunk)
+        if n <= 0 { return }
+        // While a finger is at work it has the word, also about the change that it made itself.
+        if a.engine.mode != .Idle || now - a.slid_at < 500 { continue }
+        if a.status.tell(std.text.from_utf8_slice(chunk[0..n.to_u64()]) ?? "") {
+            a.pick_accent()
+            a.pill_until = now + NEWS_MS
+            a.dirty = true
+        }
     }
 }
 
 /// Milliseconds until something needs doing without an event, or -1 for never.
 fn App.timeout(a: App, waiting_to_grab: bool) -> i32 {
-    let fading = a.wl.visible() && a.alpha != (if a.status.held || a.pill_until != 0 { 256u32 } else { 0u32 })
+    let fading = a.wl.visible() && a.alpha != (if a.shown { 256u32 } else { 0u32 })
     if waiting_to_grab || ((fading || a.moving) && a.wl.ready()) || a.volume.pid > 0 || a.light.pid > 0 { return 8 }
     if a.status.held || a.wl.visible() || a.pill_until != 0 { return 30 }
     -1
@@ -373,9 +412,10 @@ fn App.serve(mut a: App, mut pad: edgepad.pad.Pad) needs { Sys, std.sys.Env, std
     let lost = false
     while true {
         let want_grab = a.status.held && !pad.grabbed && !lost
-        let ready = Sys.poll([a.wl.fd, if pad.grabbed { pad.fd } else { -1 }], a.timeout(want_grab))
+        let ready = Sys.poll([a.wl.fd, if pad.grabbed { pad.fd } else { -1 }, a.inbox], a.timeout(want_grab))
         let now = Sys.now_ms()
         for e in a.wl.dispatch()? { a.hold(e == .Pressed, now) }
+        if ready & 4 != 0 { a.read_inbox(now) }
         try {
             if lost && a.status.held {
                 // The driver came back under a new name, or hasn't yet: look again on each press.
@@ -391,6 +431,11 @@ fn App.serve(mut a: App, mut pad: edgepad.pad.Pad) needs { Sys, std.sys.Env, std
             }
             lost = true
         } }
+        // Only after taking the touchpad: this takes long enough for a finger to land before that.
+        if a.stale {
+            a.stale = false
+            a.read_levels()
+        }
         // The release can get lost, as when the screen locks. Never keep the touchpad for that.
         if a.status.held && a.engine.mode == .Idle && now - a.touched > HOLD_LIMIT_MS { a.hold(false, now) }
         a.pump()
@@ -420,6 +465,7 @@ fn App.fingers(mut a: App, mut pad: edgepad.pad.Pad, readable: bool, now: i64) n
             }
             if passing { pad.forward(f.raw) }
             if a.engine.finger.is_some() { a.dirty = true }
+            if a.config.hud == .Action && a.engine.mode == .Draw { a.status.guess = a.guess() }
         }
     } else if !a.status.held && a.engine.mode != .Idle && a.engine.mode != .Pass && a.engine.mode != .Spent {
         // The key came up while the finger rests: cancel now, not at the next movement.
@@ -506,6 +552,16 @@ fn self_path() -> str needs { Sys } fails { Failure } {
     path
 }
 
+fn inbox_path() -> str needs { std.sys.Env } { "${runtime_dir()}/edgepad.sock" }
+
+fn show(words: [str]) needs { Sys, std.sys.Env } fails { Failure } {
+    let news = ""
+    for w in words { news.push("$w ") }
+    let trial = edgepad.hud.Status {}
+    if !trial.tell(news) { fail Failure { message: "say for example: edgepad show volume 0.5" } }
+    if Sys.tell(std.bytes.of_str(inbox_path()), std.bytes.of_str(news)) < 0 { fail Failure { message: "edgepad isn't running, or is set to show nothing" } }
+}
+
 fn running() -> bool needs { Sys, std.sys.Env } { Sys.has_owner(std.bytes.of_str(lock_path())) > 0 }
 
 /// Exists while edgepad is turned off. Kept apart from the settings, which the window rewrites.
@@ -583,6 +639,10 @@ fn run() needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure }
     let pad = open_pad()?
     let (w, h) = pad.size()
     let app = new_app(config, templates, w, h)?
+    if app.config.hud == .Off {
+        // Then `edgepad show` fails, so that whoever ran it can show the level instead.
+        let _ = std.sys.Fs.remove(inbox_path()) catch { _ => {} }
+    } else { app.inbox = Sys.listen(std.bytes.of_str(inbox_path())) }
     app.serve(mut pad) catch { e => fail Failure { message: "the compositor connection ended: $e" } }
 }
 
@@ -595,6 +655,8 @@ fn learn(name: str) needs { Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails 
     let (w, h) = pad.size()
     let app = new_app(config, [], w, h)?
     app.learning = .Some(name.clone())
+    // The pad is what says how it is going.
+    app.config.hud = .Pad
     app.status.prompt = "Draw $name"
     std.sys.Stdio.eprintln("Hold the key and draw $name in the middle of the touchpad, $EXAMPLES times.")
     app.serve(mut pad) catch { e => fail Failure { message: "the compositor connection ended: $e" } }
@@ -637,6 +699,7 @@ pub fn main() -> u8 {
                 "check" => check()?
                 "demo" => demo()?
                 "settings" => settings()?
+                "show" => show(args[1..args.len()])?
                 "describe" => describe()?
                 "save" => save()?
                 "stop" => { let _ = stop()? }

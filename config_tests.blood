@@ -20,6 +20,8 @@ test "an empty file works, without buttons or shapes" {
 }
 
 test "mistakes say what to fix" {
+    for hud in ["pad", "minimal", "action", "off"] { assert render(parse("hud = \"$hud\"")?).contains("\nhud = \"$hud\"\n") }
+    assert message("hud = \"some\"") == "hud = \"some\" must be pad, minimal, action or off"
     assert message("hud = 3") == "hud must be text in quotes"
     assert message("edge_mm = 90") == "edge_mm must be between 5 and 30"
     assert message("[left]\nslider = \"volum\"") == "[left] slider = \"volum\" isn't a slider edgepad knows"

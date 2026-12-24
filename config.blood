@@ -30,8 +30,9 @@ pub struct Slider {
 pub struct Button { pub label: str, pub icon: Icon, pub run: str }
 pub struct Gesture { pub shape: str, pub label: str, pub run: str }
 
-/// How much of the overlay to show: the whole pad, only what you're doing, or nothing.
-@derive(Copy, Eq, Show) pub enum Hud { Pad, Minimal, Off }
+/// What to show: the whole pad, the pad only for buttons and shapes, only a capsule with the
+/// action, or nothing.
+@derive(Copy, Eq, Show) pub enum Hud { Pad, Minimal, Action, Off }
 
 pub struct Config {
     pub hud: Hud
@@ -138,14 +139,15 @@ fn render_edge(key: str, s: Slider) -> str {
 
 /// The settings file for `c`. `parse` reads it back unchanged.
 pub fn render(c: Config) -> str {
-    let hud = match c.hud { .Pad => "pad", .Minimal => "minimal", .Off => "off" }
+    let hud = match c.hud { .Pad => "pad", .Minimal => "minimal", .Action => "action", .Off => "off" }
     let icons = ""
     for i in ICONS { icons.push(" ${i.name()}") }
     let out = """
 # edgepad settings. Change them in the edgepad app, or here and then run: edgepad restart
 # Saving in the app rewrites this file and keeps the old one as config.toml.bak
 
-# What to show on screen while the key is held: "pad", "minimal" or "off".
+# What to show on screen while the key is held: "pad", "minimal" for the pad only while you use a
+# button or draw, "action" for just the action in one line, or "off".
 hud = "$hud"
 
 # The colour of what is in use: "auto" follows Ambxst's theme, or a colour such as "#adc6ff".
@@ -235,8 +237,9 @@ pub fn parse(text: str) -> Config fails { Error } {
     let hud = match string(doc, "hud", "pad")? {
         "pad" => Hud.Pad
         "minimal" => Hud.Minimal
+        "action" => Hud.Action
         "off" => Hud.Off
-        other => fail bad("hud = \"$other\" must be pad, minimal or off")
+        other => fail bad("hud = \"$other\" must be pad, minimal, action or off")
     }
     let accent = string(doc, "accent", "auto")?
     if accent == "auto" { accent = "" } else if !is_color(accent) { fail bad("accent = \"$accent\" must be auto or a colour like #adc6ff") }

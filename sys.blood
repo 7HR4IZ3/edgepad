@@ -17,6 +17,8 @@ pub extern service Sys {
     fn connect(path: [u8]) -> i32 = "edge_connect"
     fn send(sock: i32, bytes: [u8], pass_fd: i32) -> i32 = "edge_send"
     fn recv(sock: i32, mut out: [u8]) -> i32 = "edge_recv"
+    fn listen(path: [u8]) -> i32 = "edge_listen"
+    fn tell(path: [u8], message: [u8]) -> i32 = "edge_tell"
     fn shm(size: u64) -> i32 = "edge_shm"
     fn blit(offset: u64, rgba: [u8], alpha: u32) -> i32 = "edge_blit"
     fn poll(fds: [i32], timeout_ms: i32) -> i32 = "edge_poll"

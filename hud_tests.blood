@@ -1,0 +1,52 @@
+namespace edgepad.hud
+
+fn touch(x: f64, y: f64) -> edgepad.engine.Touch { edgepad.engine.Touch { x, y } }
+
+fn words(p: Pill) -> str {
+    match p {
+        .Note { good, text: s, .. } => if good { s.clone() } else { "($s)" }
+        .Drawing => "drawing"
+        .None => "none"
+        _ => "other"
+    }
+}
+
+test "the action view says what lifting the finger would do" {
+    let c = edgepad.config.parse(edgepad.config.DEFAULT)?
+    c.hud = .Action
+    let layout = edgepad.engine.Layout { w: 140.0, h: 78.0, top: 13.0, left: 13.0, right: 13.0, bottom: 13.0, buttons: 7 }
+    let e = edgepad.engine.Engine.new(layout)
+    let st = Status { held: true }
+    assert !anything(c, e, st)
+
+    let _ = e.step([touch(5.0, 5.0)], true, false, 0)
+    assert words(news(c, e, st)) == "Notes" && !wants_pad(c, e, st)
+    let width = capsule_width(c, e, st)
+    let _ = e.step([touch(90.0, 5.0)], true, false, 200)
+    assert words(news(c, e, st)) == "Play/Pause" && capsule_width(c, e, st) == width
+    // Sliding off the row cancels.
+    let _ = e.step([touch(90.0, 40.0)], true, false, 300)
+    assert words(news(c, e, st)) == "(Cancel)"
+    let _ = e.step([], true, false, 400)
+    assert !anything(c, e, st)
+
+    let _ = e.step([touch(50.0, 40.0)], true, false, 1000)
+    assert !anything(c, e, st)
+    let _ = e.step([touch(70.0, 40.0)], true, false, 1200)
+    assert words(news(c, e, st)) == "drawing"
+    st.guess = .Some(1)
+    assert words(news(c, e, st)) == "Screenshot"
+    // In the other views the pad shows this.
+    c.hud = .Minimal
+    assert wants_pad(c, e, st) && words(news(c, e, st)) == "none"
+}
+
+test "levels from outside" {
+    let st = Status {}
+    assert st.tell("volume 0.52 muted") && st.volume == 0.52 && st.muted && st.pill is .Volume
+    assert st.tell("volume 0.6") && !st.muted
+    assert st.tell("brightness 1") && st.brightness == 1.0 && st.pill is .Brightness
+    assert st.tell("mic 0.8") && words(st.pill) == "Microphone 80%"
+    assert st.tell("mic 0.8 muted") && words(st.pill) == "(Microphone off)"
+    for bad in ["", "volume", "volume x", "volume -1", "volume nan", "volume 0.5 loud", "volume 0.5 muted x", "light 0.5"] { assert !st.tell(bad) }
+}

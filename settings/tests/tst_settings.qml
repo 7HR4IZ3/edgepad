@@ -198,14 +198,16 @@ TestCase {
     function test_general() {
         push("general")
         push("hud minimal")
+        shot("views")
+        push("hud action")
         push("accent #95d5a7")
         compare(ui.cfg.accent, "#95d5a7")
-        compare(ui.cfg.hud, "minimal")
+        compare(ui.cfg.hud, "action")
         const bar = find("bar show_after_ms")
         mouseClick(bar, bar.width / 2, bar.height / 2)
         compare(ui.cfg.show_after_ms, 500)
         compare(findChild(ui, "value show_after_ms").text, "500 ms")
-        verify(findChild(ui, "hud minimal").chosen)
+        verify(findChild(ui, "hud action").chosen && !findChild(ui, "hud minimal").chosen)
         shot("general")
     }
 

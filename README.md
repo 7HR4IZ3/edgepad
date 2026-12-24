@@ -24,6 +24,10 @@ Open "edgepad settings" from the launcher, or run `edgepad settings`. It writes
 `~/.config/edgepad/config.toml`, which you can also edit by hand, and keeps the previous version as
 `config.toml.bak`.
 
+Under General you choose what to show while Alt is held: the whole pad, the pad only for buttons and
+shapes, just the action in one line, or nothing. "Just the action" names what lifting the finger would
+do, and changes as you slide along the buttons or draw.
+
 The switch at the top of the window turns edgepad off, also at the next login, until it is turned on
 again. `edgepad toggle` does the same, for a key binding.
 
@@ -33,6 +37,7 @@ edgepad on            turn it on. Also: off, toggle and status
 edgepad check         check the settings and the access to the touchpad
 edgepad restart       start it, or apply settings changed by hand
 edgepad learn heart   teach it a shape by drawing it three times
+edgepad show volume 0.5   show a level that something else changed. Also: brightness and mic
 edgepad demo          show the overlay with a simulated finger
 edgepad stop          stop it until the next login
 ```
@@ -55,6 +60,19 @@ To start it at login, have Hyprland run `~/.local/bin/edgepad` when it starts.
 Many apps open their menu when Alt goes down and up with nothing in between. So at the first touch of
 each hold, the `on_use` setting has Hyprland tap Ctrl. For another hold key, `on_use` can be empty.
 
+## Volume and brightness keys
+
+`edgepad show` lets other programs use edgepad's popup. It fails when edgepad isn't running, so they
+can fall back to their own. For [Ambxst](https://github.com/Axenide/Ambxst), `ambxst-mod/` does that:
+edgepad shows what the volume and brightness keys do, and Ambxst's popup stays hidden until edgepad
+is off.
+
+```
+ambxst mods install ./ambxst-mod
+ambxst mods enable edgepad.osd
+ambxst reload
+```
+
 ## Install
 
 `./install.sh` builds it, copies it and the settings window to `~/.local`, and installs one udev rule.
@@ -73,6 +91,7 @@ when the hold key goes down and up. The settings window needs [Quickshell](https
 | `hud.blood` | Draws the overlay |
 | `config.blood` | Settings and their defaults |
 | `describe.blood` | What the settings window offers: ready-made actions, icons, shapes |
+| `ambxst-mod/` | Has Ambxst show volume and brightness through edgepad |
 | `settings/` | The settings window, in QML |
 | `main.blood` | Main loop and commands |
 | `sys.c` | The few system calls Blood can't make itself |

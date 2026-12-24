@@ -67,7 +67,7 @@ const SECOND_FINGER_MM: f64 = 3.0
 const TAP_MS: i64 = 250
 const TAP_MM: f64 = 2.5
 /// Shorter strokes than this are a slip, not a shape.
-const SHAPE_MM: f64 = 12.0
+pub const SHAPE_MM: f64 = 12.0
 
 pub fn Engine.new(layout: Layout) -> Engine { Engine { layout, trail: [] } }
 

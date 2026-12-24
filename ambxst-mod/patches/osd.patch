@@ -1,0 +1,88 @@
+diff --git a/modules/shell/osd/OSD.qml b/modules/shell/osd/OSD.qml
+index f8bb863223bd09885bd1d8b02779109bd2843a7b..4c2cab77ee05598a9744b385048dbe38a8651af0 100644
+--- a/modules/shell/osd/OSD.qml
++++ b/modules/shell/osd/OSD.qml
+@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
+ import QtQuick
+ import QtQuick.Layouts
+ import Quickshell
++import Quickshell.Io
+ import Quickshell.Wayland
+ import qs.modules.components
+ import qs.modules.theme
+@@ -172,22 +173,52 @@ PanelWindow {
+         }
+     }
+ 
++    // edgepad shows the change while it is running. Otherwise it fails, and this popup does.
++    property var latest: null
++
++    function announce(indicator, value, muted) {
++        latest = { indicator, value, muted };
++        if (!edgepad.running)
++            edgepad.send();
++    }
++
++    function showHere(news) {
++        root.osdValue = news.value;
++        root.osdMuted = news.muted;
++        GlobalStates.osdIndicator = news.indicator;
++        GlobalStates.osdVisible = true;
++        hideTimer.restart();
++    }
++
++    Process {
++        id: edgepad
++        property var sent: null
++
++        function send() {
++            sent = root.latest;
++            root.latest = null;
++            command = ["sh", "-c", "exec \"$HOME/.local/bin/edgepad\" show \"$@\" 2>/dev/null", "sh", sent.indicator, sent.value.toFixed(4)].concat(sent.muted ? ["muted"] : []);
++            running = true;
++        }
++
++        onExited: code => {
++            if (code === 0)
++                GlobalStates.osdVisible = false;
++            else
++                root.showHere(sent);
++            if (root.latest)
++                Qt.callLater(send);
++        }
++    }
++
+     // Services connections - Direct and responsive
+     Connections {
+         target: Audio
+         function onVolumeChanged(volume, muted, node) {
+-            root.osdValue = volume;
+-            root.osdMuted = muted;
+-            GlobalStates.osdIndicator = "volume";
+-            GlobalStates.osdVisible = true;
+-            hideTimer.restart();
++            root.announce("volume", volume, muted);
+         }
+         function onMicVolumeChanged(volume, muted, node) {
+-            root.osdValue = volume;
+-            root.osdMuted = muted;
+-            GlobalStates.osdIndicator = "mic";
+-            GlobalStates.osdVisible = true;
+-            hideTimer.restart();
++            root.announce("mic", volume, muted);
+         }
+     }
+ 
+@@ -196,11 +227,7 @@ PanelWindow {
+         function onBrightnessChanged(value, screen) {
+             // Check if the change happened on THIS screen or if it's a sync change
+             if (!screen || !root.targetScreen || screen.name === root.targetScreen.name || Brightness.syncBrightness) {
+-                root.osdValue = value;
+-                root.osdMuted = false;
+-                GlobalStates.osdIndicator = "brightness";
+-                GlobalStates.osdVisible = true;
+-                hideTimer.restart();
++                root.announce("brightness", value, false);
+             }
+         }
+     }

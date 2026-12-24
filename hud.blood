@@ -2,7 +2,7 @@
 ///
 /// It is one dark panel with one accent colour. As a pad, it mirrors the touchpad: the zone in use
 /// lights up, the others step back, and the middle says what is happening. When the key is let go,
-/// the panel shrinks to a capsule with the result.
+/// the panel shrinks to a capsule with the result. The setting `hud = "action"` shows only the capsule.
 namespace edgepad.hud
 
 pub const WIDTH: f64 = 640.0
@@ -19,6 +19,8 @@ const WHITE: str = "#ffffff"
 /// What just happened.
 pub enum Pill {
     None,
+    /// A stroke that doesn't look like any shape yet.
+    Drawing,
     Volume,
     Brightness,
     /// `count` steps in a row in the same direction.
@@ -39,7 +41,35 @@ pub struct Status {
     pub dial: f64 = 0.0
     /// What to show in the middle of an unused pad instead of the known shapes.
     pub prompt: str = ""
+    /// The shape in the settings that the unfinished stroke looks like.
+    pub guess: Option<u64> = .None
     pub accent: str = "#adc6ff"
+}
+
+/// Takes news of a level from outside, such as "volume 0.52 muted". Returns whether it made sense.
+pub fn Status.tell(mut st: Status, news: str) -> bool {
+    let words = news.trim().split(" ")
+    if words.len() < 2 || words.len() > 3 { return false }
+    let muted = words.len() == 3
+    let value = std.num.parse_f64(words[1]) ?? return false
+    if !(value >= 0.0 && value <= 10.0) || (muted && words[2] != "muted") { return false }
+    match words[0] {
+        "volume" => {
+            st.volume = value
+            st.muted = muted
+            st.pill = .Volume
+        }
+        "brightness" => {
+            st.brightness = value
+            st.pill = .Brightness
+        }
+        "mic" => {
+            let text = if muted { "Microphone off" } else { "Microphone ${std.f64.round(value * 100.0).to_i64()}%" }
+            st.pill = .Note { good: !muted, icon: .Some(.Mic), shape: "", text }
+        }
+        _ => return false
+    }
+    true
 }
 
 fn index(z: edgepad.engine.Zone) -> u64 { match z { .Top => 0, .Left => 1, .Right => 2, .Bottom => 3, .Middle => 4 } }
@@ -66,9 +96,30 @@ fn wants_pad(c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status) -> 
     st.held && (c.hud == .Pad || (c.hud == .Minimal && busy))
 }
 
+/// What the capsule shows: what just happened, or with `hud = "action"` what would happen if the
+/// finger was lifted now.
+fn news(c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status) -> Pill {
+    if c.hud == .Action && st.held {
+        if e.mode == .Press {
+            let i = e.hover ?? return .Note { good: false, icon: .None, shape: "", text: "Cancel" }
+            return .Note { good: true, icon: .Some(c.buttons[i].icon), shape: "", text: c.buttons[i].label.clone() }
+        }
+        if e.mode == .Draw && edgepad.shape.length(e.trail) >= edgepad.engine.SHAPE_MM {
+            let i = st.guess ?? return .Drawing
+            return .Note { good: true, icon: .None, shape: c.gestures[i].shape.clone(), text: c.gestures[i].label.clone() }
+        }
+    }
+    st.pill.clone()
+}
+
+/// Whether there is anything to show.
+pub fn anything(c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status) -> bool {
+    wants_pad(c, e, st) || !(news(c, e, st) is .None)
+}
+
 /// The state to appear in: the pad grows the last bit to its size.
 pub fn Motion.start(c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status) -> Motion {
-    Motion { pad: if wants_pad(c, e, st) { 0.9 } else { 0.0 }, capsule: capsule_width(c, st) }
+    Motion { pad: if wants_pad(c, e, st) { 0.9 } else { 0.0 }, capsule: capsule_width(c, e, st) }
 }
 
 /// Moves everything on by `ms`. Returns whether it is still moving.
@@ -83,7 +134,8 @@ pub fn Motion.step(mut m: Motion, c: edgepad.config.Config, e: edgepad.engine.En
         m.hover = if m.lit < 0.05 { i.to_f64() } else { glide(m.hover, i.to_f64(), share) }
     }
     m.lit = glide(m.lit, if e.hover.is_some() { 1.0 } else { 0.0 }, share)
-    m.capsule = if m.pad > 0.95 { capsule_width(c, st) } else { glide(m.capsule, capsule_width(c, st), share) }
+    let width = capsule_width(c, e, st)
+    m.capsule = if m.pad > 0.95 { width } else { glide(m.capsule, width, share) }
     let moving = m.pad != before.pad || m.hover != before.hover || m.lit != before.lit || m.capsule != before.capsule
     for i in 0..5u64 { moving = moving || m.focus[i] != before.focus[i] }
     moving
@@ -338,17 +390,24 @@ fn stroke_path(mut b: std.bytes.Bytes, trail: [edgepad.shape.Pt], ox: f64, oy: f
     b.push_str("\"/>")
 }
 
+/// A stroke centred on a point, scaled by `k`, or to a height or width of `-k` when that is negative.
+fn centred(mut b: std.bytes.Bytes, points: [edgepad.shape.Pt], x: f64, y: f64, k: f64, style: str) {
+    if points.len() == 0 { return }
+    let lo = points[0]
+    let hi = points[0]
+    for p in points {
+        lo = edgepad.shape.Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+        hi = edgepad.shape.Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+    }
+    let scale = if k < 0.0 { (0.0 - k) / std.f64.max(std.f64.max(hi.x - lo.x, hi.y - lo.y), 0.001) } else { k }
+    stroke_path(mut b, points, x - (lo.x + hi.x) / 2.0 * scale, y - (lo.y + hi.y) / 2.0 * scale, scale, style)
+}
+
 /// The shape called `name`, centred on a point. Returns whether there is one.
 fn sketch(mut b: std.bytes.Bytes, shapes: [edgepad.shape.Template], name: str, x: f64, y: f64, size: f64, width: f64, color: str, opacity: f64) -> bool {
     for t in shapes {
         if t.name != name || t.points.len() == 0 { continue }
-        let lo = t.points[0]
-        let hi = t.points[0]
-        for p in t.points {
-            lo = edgepad.shape.Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
-            hi = edgepad.shape.Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
-        }
-        stroke_path(mut b, t.points, x - (lo.x + hi.x) / 2.0 * size, y - (lo.y + hi.y) / 2.0 * size, size, "stroke=\"$color\" stroke-opacity=\"$opacity\" stroke-width=\"$width\"")
+        centred(mut b, t.points, x, y, size, "stroke=\"$color\" stroke-opacity=\"$opacity\" stroke-width=\"$width\"")
         return true
     }
     false
@@ -390,7 +449,7 @@ fn middle(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.En
                 text(mut b, fit(words, 24.0, 420.0), x, y + low, 24.0, 0.5, WHITE, if good { 1.0 } else { 0.6 }, 26.0)
             }
         }
-        .None => {
+        .None | .Drawing => {
             if active(e).is_some() { return }
             if !st.prompt.is_empty() {
                 text(mut b, fit(st.prompt, 24.0, 440.0), x, y + 8.0, 24.0, 0.5, WHITE, 0.9, 26.0)
@@ -449,30 +508,49 @@ fn pad(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.Engin
 
 const LEAD: f64 = 44.0
 
-fn capsule_width(c: edgepad.config.Config, st: Status) -> f64 {
+fn note_width(words: str) -> f64 { LEAD + 46.0 + text_width(fit(words, 17.0, 380.0), 17.0) }
+
+fn capsule_width(c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status) -> f64 {
+    if c.hud == .Action && st.held && (e.mode == .Press || e.mode == .Draw) {
+        // As wide as the longest name, so that it keeps still while you go through them.
+        let widest = note_width(if e.mode == .Press { "Cancel" } else { "Drawing" })
+        if e.mode == .Press { for b in c.buttons { widest = std.f64.max(widest, note_width(b.label)) } }
+        else { for g in c.gestures { widest = std.f64.max(widest, note_width(g.label)) } }
+        return widest
+    }
     match st.pill {
-        .None => 200.0
+        .None | .Drawing => 200.0
         .Volume | .Brightness => 320.0
         .Step { zone, up, count } => {
             let s = match zone { .Left => c.left, .Right => c.right, _ => c.bottom }
             LEAD + 46.0 + text_width(fit(if up { s.up_label } else { s.down_label }, 17.0, 380.0), 17.0) + (if count > 1 { 14.0 + text_width("${count}x", 15.0) } else { 0.0 })
         }
-        .Note { text: words, .. } => LEAD + 46.0 + text_width(fit(words, 17.0, 380.0), 17.0)
+        .Note { text: words, .. } => note_width(words)
     }
 }
 
 /// What just happened, in one line. `r` is the inside of the capsule.
-fn capsule(mut b: std.bytes.Bytes, c: edgepad.config.Config, st: Status, shapes: [edgepad.shape.Template], r: Rect) {
+fn capsule(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status, shapes: [edgepad.shape.Template], r: Rect) {
     let y = r.y + r.h / 2.0
     let x = r.x + LEAD / 2.0
     let words = r.x + LEAD + 14.0
-    match st.pill {
+    let now = news(c, e, st)
+    match now {
         .None => {}
+        .Drawing => {
+            circle(mut b, x, y, LEAD / 2.0, paint(WHITE, 0.14))
+            centred(mut b, e.trail, x, y, -20.0, "stroke=\"#fff\" stroke-width=\"2.4\"")
+            text(mut b, "Drawing", words, y + 6.0, 17.0, 0.0, WHITE, 0.6, 20.0)
+        }
         .Volume | .Brightness => {
-            let kind: edgepad.config.SliderKind = if st.pill is .Volume { .Volume } else { .Brightness }
+            let kind: edgepad.config.SliderKind = if now is .Volume { .Volume } else { .Brightness }
             let v = level_value(kind, st)
             level(mut b, r, true, level_icon(kind, st), v, 1.0, 1.0, st.accent)
-            text(mut b, "${std.f64.round(v * 100.0).to_i64()}", r.x + r.w - 18.0, y + 6.0, 17.0, 1.0, if v > 0.88 { ink(st.accent) } else { WHITE.clone() }, 1.0, 20.0)
+            // The number stands at the end, and moves into the fill once that would reach it.
+            let digits = "${std.f64.round(v * 100.0).to_i64()}"
+            let end = mix(LEAD, r.w, std.f64.min(v, 1.0))
+            let inside = end > r.w - 26.0 - text_width(digits, 17.0)
+            text(mut b, digits, r.x + (if inside { end - 14.0 } else { r.w - 18.0 }), y + 6.0, 17.0, 1.0, if inside { ink(st.accent) } else { WHITE.clone() }, 1.0, 20.0)
         }
         .Step { zone, up, count } => {
             let s = match zone { .Left => c.left, .Right => c.right, _ => c.bottom }
@@ -484,7 +562,7 @@ fn capsule(mut b: std.bytes.Bytes, c: edgepad.config.Config, st: Status, shapes:
         }
         .Note { good, icon: i, shape: name, text: label } => {
             circle(mut b, x, y, LEAD / 2.0, if good { paint(st.accent, 1.0) } else { paint(WHITE, 0.14) })
-            if i is .Some(picture) { icon(mut b, picture, x, y, 22.0, ink(st.accent), 1.0) }
+            if i is .Some(picture) { icon(mut b, picture, x, y, 22.0, if good { ink(st.accent) } else { WHITE.clone() }, 1.0) }
             else if !sketch(mut b, shapes, name, x, y, 19.0, 2.4, ink(st.accent), 1.0) { icon(mut b, if good { .Star } else { .Close }, x, y, 20.0, if good { ink(st.accent) } else { WHITE.clone() }, 1.0) }
             text(mut b, fit(label, 17.0, 380.0), words, y + 6.0, 17.0, 0.0, WHITE, 1.0, 20.0)
         }
@@ -504,7 +582,7 @@ fn group(mut b: std.bytes.Bytes, opacity: f64) -> bool {
 pub fn draw(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.Engine, st: Status, m: Motion, shapes: [edgepad.shape.Template]) {
     b.clear()
     b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 420\">")
-    if wants_pad(c, e, st) || !(st.pill is .None) {
+    if anything(c, e, st) {
         let k = std.f64.min(PAD_W / e.layout.w, PAD_H / e.layout.h)
         let w = e.layout.w * k
         let h = e.layout.h * k
@@ -518,7 +596,7 @@ pub fn draw(mut b: std.bytes.Bytes, c: edgepad.config.Config, e: edgepad.engine.
             b.push_str("</g>")
         }
         if group(mut b, std.num.clamp(1.0 - t * 2.5, 0.0, 1.0)) {
-            capsule(mut b, c, st, shapes, Rect { x: small.x + 6.0, y: small.y + 6.0, w: small.w - 12.0, h: LEAD })
+            capsule(mut b, c, e, st, shapes, Rect { x: small.x + 6.0, y: small.y + 6.0, w: small.w - 12.0, h: LEAD })
             b.push_str("</g>")
         }
     }
