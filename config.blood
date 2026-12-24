@@ -143,7 +143,7 @@ pub fn render(c: Config) -> str {
     let icons = ""
     for i in ICONS { icons.push(" ${i.name()}") }
     let out = """
-# edgepad settings. Change them in the edgepad app, or here and then run: edgepad restart
+# Edgepad settings. Change them in the Edgepad app, or here and then run: edgepad restart
 # Saving in the app rewrites this file and keeps the old one as config.toml.bak
 
 # What to show on screen while the key is held: "pad", "minimal" for the pad only while you use a

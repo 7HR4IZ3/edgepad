@@ -192,7 +192,7 @@ TestCase {
         push("power")
         compare(powers.signalArguments[1][0], true)
         ui.saved(ui.savedToml)
-        compare(ui.message, "Saved, for when edgepad is on.")
+        compare(ui.message, "Saved, for when Edgepad is on.")
     }
 
     function test_general() {
@@ -208,6 +208,7 @@ TestCase {
         compare(ui.cfg.show_after_ms, 500)
         compare(findChild(ui, "value show_after_ms").text, "500 ms")
         verify(findChild(ui, "hud action").chosen && !findChild(ui, "hud minimal").chosen)
+        wait(250)
         shot("general")
     }
 

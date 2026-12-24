@@ -1,102 +1,85 @@
-# edgepad
+<p align="center"><img src="install/edgepad.svg" width="96" alt=""></p>
+<h1 align="center">Edgepad</h1>
+<p align="center">Hold Alt and your touchpad becomes a control pad. Let go and it's a touchpad again.</p>
 
-Hold Alt and the touchpad becomes a control pad. Let go and it's a normal touchpad again.
-A Linux and Hyprland take on [ZincWolf Trackpad](https://zincwolf.app/trackpad), written in
-[Blood](https://github.com/anomalyco/blood).
+![The overlay in use: volume, buttons, skipping and drawing a shape](docs/overlay.png)
 
-![The overlay](docs/overlay.png)
+Edgepad is for [Hyprland](https://hypr.land) on Linux. It is written in
+[Blood](https://github.com/anomalyco/blood) and inspired by
+[ZincWolf Trackpad](https://zincwolf.app/trackpad).
 
-| Where | What it does at first |
+## What it does
+
+While you hold Alt:
+
+| Where | At first it does this |
 |---|---|
-| Right edge | Volume |
-| Left edge | Screen brightness |
+| Right edge | Changes the volume |
+| Left edge | Changes the screen brightness |
 | Bottom edge | Skips back or forward 5 seconds |
-| Top edge | Your buttons, such as previous, play/pause and next. Slide across and lift, or tap |
-| Middle | Draw a shape: circle, tick or Z |
+| Top edge | Runs one of up to eight buttons. Slide across and lift, or tap |
+| Middle | Runs an action when you draw a shape: circle, tick or Z |
 
-Two fingers, taps in the middle and pressing the pad still go to the desktop while Alt is held.
+- **All of it can be changed** in the settings window, including your own commands and shapes.
+- **Your touchpad keeps working.** Two fingers, taps in the middle and pressing the pad still go to the
+  desktop.
+- **You choose how much you see:** the whole pad, or just the action in one line.
+- **It can show your volume and brightness keys too**, in place of your desktop's own popup.
+- **It never reads the keyboard.** Hyprland tells it when the hold key goes down and up.
 
-## Settings
-
-![The settings window](docs/settings.png)
-
-Open "edgepad settings" from the launcher, or run `edgepad settings`. It writes
-`~/.config/edgepad/config.toml`, which you can also edit by hand, and keeps the previous version as
-`config.toml.bak`.
-
-Under General you choose what to show while Alt is held: the whole pad, the pad only for buttons and
-shapes, just the action in one line, or nothing. "Just the action" names what lifting the finger would
-do, and changes as you slide along the buttons or draw.
-
-The switch at the top of the window turns edgepad off, also at the next login, until it is turned on
-again. `edgepad toggle` does the same, for a key binding.
-
-```
-edgepad settings      open the settings window
-edgepad on            turn it on. Also: off, toggle and status
-edgepad check         check the settings and the access to the touchpad
-edgepad restart       start it, or apply settings changed by hand
-edgepad learn heart   teach it a shape by drawing it three times
-edgepad show volume 0.5   show a level that something else changed. Also: brightness and mic
-edgepad demo          show the overlay with a simulated finger
-edgepad stop          stop it until the next login
-```
-
-The hold key is set in Hyprland, not here. The layer rule blurs what is behind the overlay:
-
-```lua
-for _, key in ipairs({ "Alt_L", "Alt_R" }) do
-    hl.bind(key, hl.dsp.global("edgepad:hold"), { non_consuming = true, ignore_mods = true })
-end
--- Alt was for one of these shortcuts, so edgepad ends its hold and hides.
-for _, keys in ipairs({ "ALT + Tab", "ALT + SHIFT + Tab", "ALT + Space" }) do
-    hl.bind(keys, hl.dsp.global("edgepad:cancel"))
-end
-hl.layer_rule({ name = "edgepad", match = { namespace = "^edgepad$" }, blur = true, ignore_alpha = 0.3, no_anim = true })
-```
-
-To start it at login, have Hyprland run `~/.local/bin/edgepad` when it starts.
-
-Many apps open their menu when Alt goes down and up with nothing in between. So at the first touch of
-each hold, the `on_use` setting has Hyprland tap Ctrl. For another hold key, `on_use` can be empty.
-
-## Volume and brightness keys
-
-`edgepad show` lets other programs use edgepad's popup. It fails when edgepad isn't running, so they
-can fall back to their own. For [Ambxst](https://github.com/Axenide/Ambxst), `ambxst-mod/` does that:
-edgepad shows what the volume and brightness keys do, and Ambxst's popup stays hidden until edgepad
-is off.
-
-```
-ambxst mods install ./ambxst-mod
-ambxst mods enable edgepad.osd
-ambxst reload
-```
+!["Just the action": volume, a button, a stroke in progress and a recognized circle](docs/action.png)
 
 ## Install
 
-`./install.sh` builds it, copies it and the settings window to `~/.local`, and installs one udev rule.
-`./install.sh update` skips the rule. The rule gives the logged-in user the touchpad and `/dev/uinput`,
-so any program you run can also simulate input. edgepad never opens the keyboard: Hyprland tells it
-when the hold key goes down and up. The settings window needs [Quickshell](https://quickshell.org).
+You need:
 
-## Code
+- Hyprland with a Lua config. Edgepad is tested with 0.57.
+- Blood. Follow [its instructions](https://github.com/anomalyco/blood#readme); it fetches the version
+  that Edgepad needs.
+- [Quickshell](https://quickshell.org), for the settings window.
+- `wpctl` (WirePlumber), `brightnessctl` and `playerctl`, for volume, brightness and media.
 
-| File | Contents |
-|---|---|
-| `engine.blood` | Finger positions to gestures. Pure, so the tests need no hardware |
-| `shape.blood` | Shape recognizer |
-| `pad.blood` | Reads the touchpad, and hands touches back |
-| `wl.blood` | Wayland client |
-| `hud.blood` | Draws the overlay |
-| `config.blood` | Settings and their defaults |
-| `describe.blood` | What the settings window offers: ready-made actions, icons, shapes |
-| `ambxst-mod/` | Has Ambxst show volume and brightness through edgepad |
-| `settings/` | The settings window, in QML |
-| `main.blood` | Main loop and commands |
-| `sys.c` | The few system calls Blood can't make itself |
+Then:
 
-`blood test` runs the tests, and `tools/test_settings.sh` those of the settings window.
+```sh
+git clone https://github.com/7HR4IZ3/edgepad.git
+cd edgepad
+./install.sh
+```
+
+This builds Edgepad, installs it to `~/.local` and starts it. It asks for your password to install
+[one device rule](install/70-edgepad.rules), which lets you use the touchpad and `/dev/uinput`
+without root. Any program that you run can then simulate input too.
+
+Last, [add the hold key to your Hyprland config](docs/hyprland.md). Without it, nothing happens when you
+hold Alt.
+
+To update, run `git pull` and `./install.sh update`, which doesn't need your password.
+
+## Use
+
+Open **Edgepad** from your launcher, or run `edgepad settings`.
+
+![The settings window](docs/settings.png)
+
+The switch at the top turns Edgepad off until you turn it on again, also after the next login.
+
+## Documentation
+
+- [Using Edgepad](docs/usage.md): gestures, views, your own shapes and all commands
+- [Settings file](docs/configuration.md): every setting in `config.toml`
+- [Hyprland setup](docs/hyprland.md): the hold key, starting at login and other shortcuts with Alt
+- [Volume and brightness keys](docs/popups.md): Ambxst and other desktops
+- [Troubleshooting](docs/troubleshooting.md), and how to uninstall
+- [Development](docs/development.md): how it works, the code and the tests
+
+## Good to know
+
+- Edgepad works only on Hyprland.
+- Some ready-made actions belong to one setup: Notes, Screenshot, Launcher, Clipboard and Lock use
+  [Ambxst](https://github.com/Axenide/Ambxst), All windows uses a separate Quickshell overview, Terminal
+  opens Ghostty and Browser opens Zen. On another setup, replace them with your own commands.
+- The overlay can write only plain English letters, digits and signs. Other characters show as `?`.
 
 ## License
 

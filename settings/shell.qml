@@ -40,7 +40,7 @@ ShellRoot {
         command: [shell.edgepad, "describe"]
         running: true
         then: (code, text, error) => {
-            if (code !== 0) ui.report(error || "edgepad can't read its settings.", true)
+            if (code !== 0) ui.report(error || "Edgepad can't read its settings.", true)
             else if (shapesOnly) ui.loadShapes(JSON.parse(text))
             else ui.load(JSON.parse(text))
         }
@@ -59,7 +59,7 @@ ShellRoot {
     Command {
         id: restart
         command: [shell.edgepad, "restart"]
-        then: (code, text, error) => { if (code !== 0) ui.report("Saved, but edgepad didn't restart: " + error, true) }
+        then: (code, text, error) => { if (code !== 0) ui.report("Saved, but Edgepad didn't restart: " + error, true) }
     }
 
     Command {
@@ -102,7 +102,7 @@ ShellRoot {
     }
 
     FloatingWindow {
-        title: "edgepad settings"
+        title: "Edgepad"
         implicitWidth: 1240
         implicitHeight: 760
         // Hyprland lets a window with one possible size float.

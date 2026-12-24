@@ -1,9 +1,9 @@
 {
   "manifestVersion": 1,
   "id": "edgepad.osd",
-  "name": "edgepad popup",
+  "name": "Edgepad popup",
   "version": "1.0.0",
-  "description": "While edgepad is running, it shows volume, microphone and brightness changes, and Ambxst's own popup stays hidden.",
+  "description": "While Edgepad is running, it shows volume, microphone and brightness changes, and Ambxst's own popup stays hidden.",
   "author": "7HR4IZ3",
   "localization": {
     "mode": "none"

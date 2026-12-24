@@ -82,7 +82,7 @@ Rectangle {
 
     function report(text, bad) { message = text; failed = bad }
 
-    function saved(toml) { savedToml = toml; report(on ? "Saved. edgepad is using these settings." : "Saved, for when edgepad is on.", false) }
+    function saved(toml) { savedToml = toml; report(on ? "Saved. Edgepad is using these settings." : "Saved, for when Edgepad is on.", false) }
 
     function toToml(c) {
         // A JSON string is also a valid TOML string.
@@ -746,7 +746,7 @@ Rectangle {
                     }
                 }
             }
-            Caption { text: "Or teach edgepad your own. Its name is one word" }
+            Caption { text: "Or teach Edgepad your own. Its name is one word" }
             RowLayout {
                 Field { id: newShape; objectName: "newShape"; name: "New shape"; placeholderText: "heart"; onAccepted: if (teach.enabled) teach.clicked() }
                 TextButton {
@@ -853,8 +853,8 @@ Rectangle {
             spacing: 0
             RowLayout {
                 spacing: 10
-                Title { text: "edgepad"; font.pixelSize: 26; Layout.fillWidth: true }
-                Switch { objectName: "power"; name: "edgepad"; visible: root.cfg !== null; on: root.on; onClicked: root.powerRequested(!root.on) }
+                Title { text: "Edgepad"; font.pixelSize: 26; Layout.fillWidth: true }
+                Switch { objectName: "power"; name: "Edgepad"; visible: root.cfg !== null; on: root.on; onClicked: root.powerRequested(!root.on) }
                 TextButton { objectName: "general"; name: "General"; base: root.white(0.06); chosen: root.part === "general"; onClicked: root.select("general", 0) }
             }
             Item { Layout.fillHeight: true }
@@ -866,7 +866,7 @@ Rectangle {
             Caption {
                 Layout.alignment: Qt.AlignHCenter
                 Layout.topMargin: 18
-                text: root.on ? "Click any part to change it. Drag the buttons to reorder them." : "edgepad is off, so Alt and the touchpad work as usual."
+                text: root.on ? "Click any part to change it. Drag the buttons to reorder them." : "Edgepad is off, so Alt and the touchpad work as usual."
             }
             Item { Layout.fillHeight: true }
             // Only here when there is something to save or say.
