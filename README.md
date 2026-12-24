@@ -78,3 +78,8 @@ when the hold key goes down and up. The settings window needs [Quickshell](https
 | `sys.c` | The few system calls Blood can't make itself |
 
 `blood test` runs the tests, and `tools/test_settings.sh` those of the settings window.
+
+## License
+
+[MIT](LICENSE), except `glyphs.blood`. Its letter shapes come from the font Adwaita Sans, under the
+[SIL Open Font License 1.1](LICENSES/AdwaitaSans-OFL.txt).
