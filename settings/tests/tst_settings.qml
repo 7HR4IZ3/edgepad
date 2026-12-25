@@ -73,7 +73,7 @@ TestCase {
         wait(250)
     }
 
-    function shot(name) { waitForRendering(ui); grabImage(ui).save(Qt.resolvedUrl("shot-" + name + ".png").toString().replace("file://", "")) }
+    function shot(name) { grabImage(ui).save(Qt.resolvedUrl("shot-" + name + ".png").toString().replace("file://", "")) }
 
     function test_nothing_changed_at_first() {
         compare(ui.changed, false)
