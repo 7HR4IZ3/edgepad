@@ -31,6 +31,7 @@ TestCase {
     function init() {
         saves.clear(); tries.clear(); learns.clear(); powers.clear()
         ui.load(Object.assign(JSON.parse(description), { on: true }))
+        ui.apps = ["Files", "Firefox", "Text Editor"].map(a => ({ label: a, icon: "star", image: "", run: `gtk-launch ${a.replace(" ", "")}.desktop` }))
         ui.select("button", 0)
         ui.report("", false)
         wait(0)
@@ -179,6 +180,29 @@ TestCase {
         wait(250)
         shot("learn")
         ui.learning = ""
+    }
+
+    function test_open_an_app() {
+        push("shape1")
+        push("tab Apps")
+        type("findApp", "fi")
+        verify(findChild(ui, "app Files") && !findChild(ui, "app Text Editor"))
+        push("app Firefox")
+        compare(JSON.stringify(ui.cfg.shape[1]), JSON.stringify({ shape: "tick", label: "Firefox", run: "gtk-launch Firefox.desktop" }))
+        verify(findChild(ui, "app Firefox").chosen && !findChild(ui, "app Files").chosen)
+        mouseMove(ui, 400, 20)
+        wait(300)
+        shot("app")
+        // Coming back shows the tab with the chosen app, and all apps.
+        push("shape0")
+        verify(!findChild(ui, "app Firefox"))
+        push("shape1")
+        verify(find("app Firefox").chosen && findChild(ui, "app Text Editor"))
+        // A button gets a picture as well.
+        push("button0")
+        push("tab Apps")
+        push("app Files")
+        compare(JSON.stringify(ui.cfg.button[0]), JSON.stringify({ label: "Files", icon: "star", run: "gtk-launch Files.desktop" }))
     }
 
     function test_turn_off_and_on() {

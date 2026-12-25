@@ -21,6 +21,7 @@ While you hold Alt:
 | Middle | Runs an action when you draw a shape: circle, tick or Z |
 
 - **All of it can be changed** in the settings window, including your own commands and shapes.
+- **Shapes and buttons can open your apps.** Pick any installed app from a list.
 - **Your touchpad keeps working.** Two fingers, taps in the middle and pressing the pad still go to the
   desktop.
 - **You choose how much you see:** the whole pad, or just the action in one line.
@@ -37,6 +38,7 @@ You need:
 - Blood. Follow [its instructions](https://github.com/anomalyco/blood#readme); it fetches the version
   that Edgepad needs.
 - [Quickshell](https://quickshell.org), for the settings window.
+- `gtk-launch` (GTK 3), to open apps you pick, unless uwsm manages your session.
 - `wpctl` (WirePlumber), `brightnessctl` and `playerctl`, for volume, brightness and media.
 
 Then:

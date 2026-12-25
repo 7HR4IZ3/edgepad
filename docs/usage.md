@@ -30,6 +30,11 @@ Under **General**, choose what to show while you hold Alt:
 
 The pad appears when you touch it, or after half a second of holding Alt. You can change that time.
 
+## Opening apps
+
+Select a shape or button in the settings window, go to the **Apps** tab and pick an app. Then **Save**.
+Drawing the shape opens the app. To give an app a shape of its own, click the **+** in the middle first.
+
 ## Your own shapes
 
 Edgepad knows these shapes: circle, tick, Z, square, triangle, caret, V, and straight lines up, down,

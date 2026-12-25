@@ -46,6 +46,30 @@ ShellRoot {
         }
     }
 
+    // How to open an app: through uwsm if it manages the session, as it then tracks each app by itself.
+    property string launcher: ""
+    Command {
+        command: ["sh", "-c", "uwsm check is-active"]
+        running: true
+        then: code => { shell.launcher = code === 0 ? "uwsm app --" : "gtk-launch"; listApps.restart() }
+    }
+
+    // Changes once for every app while Quickshell reads them, so wait until it is done.
+    readonly property var entries: DesktopEntries.applications.values
+    onEntriesChanged: listApps.restart()
+    Timer {
+        id: listApps
+        interval: 100
+        onTriggered: {
+            if (!shell.launcher) return
+            const quote = s => /^[\w.-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`
+            ui.apps = [...shell.entries].map(e => ({
+                label: e.name, icon: "star", image: Quickshell.iconPath(e.icon, true),
+                run: `${shell.launcher} ${quote(e.id + ".desktop")}`
+            })).sort((a, b) => a.label.localeCompare(b.label))
+        }
+    }
+
     Command {
         id: save
         command: [shell.edgepad, "save"]

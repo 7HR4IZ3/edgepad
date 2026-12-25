@@ -15,6 +15,8 @@ Rectangle {
 
     // What `edgepad describe` printed.
     property var info: ({ actions: [], sliders: [], icons: [], shapes: [] })
+    // The installed apps: { label, icon, image, run }.
+    property var apps: []
     property var cfg: null
     // Whether edgepad is running.
     property bool on: true
@@ -276,6 +278,8 @@ Rectangle {
         id: tile
         property string icon
         property string shape
+        // A picture to show instead of an icon.
+        property string image
         property string label: name
         height: 78
         base: root.white(0.05)
@@ -283,7 +287,8 @@ Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             y: 15
             width: 24; height: 24
-            source: tile.shape ? root.shapeSvg(tile.shape, tile.ink) : root.iconSvg(tile.icon, tile.ink)
+            asynchronous: tile.image !== ""
+            source: tile.image ? tile.image : tile.shape ? root.shapeSvg(tile.shape, tile.ink) : root.iconSvg(tile.icon, tile.ink)
         }
         Words {
             anchors.horizontalCenter: parent.horizontalCenter
@@ -307,20 +312,23 @@ Rectangle {
         implicitHeight: 42
         radius: 21
         color: root.white(0.05)
-        Row {
+        RowLayout {
             anchors { fill: parent; margins: 4 }
+            spacing: 0
             Repeater {
                 model: segments.options
                 Pushable {
                     required property var modelData
                     objectName: `${segments.prefix} ${modelData[0]}`
                     name: modelData[1]
-                    width: (segments.width - 8) / segments.options.length
-                    height: 34
+                    // Longer names get more room.
+                    implicitWidth: caption.implicitWidth
+                    implicitHeight: 34
+                    Layout.fillWidth: true
                     radius: 17
                     chosen: segments.value === modelData[0]
                     onClicked: segments.picked(modelData[0])
-                    Words { anchors.centerIn: parent; text: parent.name; color: parent.ink; font { pixelSize: 13; weight: Font.Medium } }
+                    Words { id: caption; anchors.centerIn: parent; text: parent.name; color: parent.ink; font { pixelSize: 13; weight: Font.Medium } }
                 }
             }
         }
@@ -620,22 +628,23 @@ Rectangle {
     // Picks what a button or shape does.
     component ActionPicker: ColumnLayout {
         id: picker
-        readonly property var current: root.info.actions.find(a => a.run === root.item?.run)
+        readonly property string currentTab: root.info.actions.find(a => a.run === root.item?.run)?.group
+            ?? (root.apps.some(a => a.run === root.item?.run) ? "Apps" : "Command")
         // Stays on a tab that was picked by hand until another part is selected.
-        property string tab: current?.group ?? "Command"
+        property string tab: currentTab
         spacing: 14
         Connections {
             target: root
-            function onIndexChanged() { picker.tab = Qt.binding(() => picker.current?.group ?? "Command") }
+            function onIndexChanged() { picker.tab = Qt.binding(() => picker.currentTab); search.clear() }
         }
         Segments {
             prefix: "tab"
-            options: [...new Set(root.info.actions.map(a => a.group)), "Command"].map(g => [g, g])
+            options: [...new Set(root.info.actions.map(a => a.group)), "Apps", "Command"].map(g => [g, g])
             value: picker.tab
             onPicked: value => picker.tab = value
         }
         Grid {
-            visible: picker.tab !== "Command"
+            visible: picker.tab !== "Command" && picker.tab !== "Apps"
             Layout.fillWidth: true
             columns: 3
             spacing: 8
@@ -649,6 +658,33 @@ Rectangle {
                     icon: modelData.icon
                     chosen: root.item?.run === modelData.run
                     onClicked: { picker.tab = modelData.group; root.useAction(modelData) }
+                }
+            }
+        }
+        ColumnLayout {
+            id: appList
+            readonly property var found: picker.tab !== "Apps" ? []
+                : root.apps.filter(a => a.label.toLowerCase().includes(search.text.trim().toLowerCase()))
+            visible: picker.tab === "Apps"
+            spacing: 14
+            Field { id: search; objectName: "findApp"; name: "Find an app"; placeholderText: "Find an app" }
+            Caption { visible: appList.found.length === 0; text: "No app found" }
+            Grid {
+                Layout.fillWidth: true
+                columns: 3
+                spacing: 8
+                Repeater {
+                    model: appList.found
+                    Tile {
+                        required property var modelData
+                        objectName: "app " + modelData.label
+                        width: (picker.width - 16) / 3
+                        name: modelData.label
+                        icon: modelData.icon
+                        image: modelData.image
+                        chosen: root.item?.run === modelData.run
+                        onClicked: { picker.tab = "Apps"; root.useAction(modelData) }
+                    }
                 }
             }
         }

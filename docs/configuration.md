@@ -85,3 +85,6 @@ run = "my-window-switcher"
 `shape` is a shape that you taught Edgepad, or a built-in one: `circle`, `tick`, `z`, `square`,
 `triangle`, `caret`, `v`, `up`, `down`, `left`, `right`. Without a `label`, the overlay shows the
 shape's name.
+
+To open an app, let `run` start its desktop entry, which is what the **Apps** tab in the settings window
+fills in: `uwsm app -- firefox.desktop` if uwsm manages your session, or else `gtk-launch firefox.desktop`.
